@@ -1,0 +1,89 @@
+# Python caches and environments
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+venv/
+.venv/
+env/
+ENV/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Frontend dependencies and build output
+**/node_modules/
+**/dist/
+**/build/
+**/.vite/
+**/.cache/
+**/.output/
+**/.turbo/
+**/.parcel-cache/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Logs and runtime files
+logs/
+**/logs/
+*.log
+*.pid
+*.seed
+
+# Generated recordings, evidence, exports, and temporary media
+clips/
+evidence/
+evidence_smoke/
+evidence_test/
+recordings/
+screenshots/
+exports/
+captures/
+temp/
+tmp/
+runs/
+sample_clips/
+
+# Local databases and caches
+*.db
+*.sqlite
+*.sqlite3
+*.cache
+opencv_cache/
+
+# Large ML model artifacts
+*.pt
+*.onnx
+*.engine
+*.safetensors
+
+# IDE and OS files
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+*.suo
+*.swp
+*.swo
+
+# Packaging and test reports
+*.egg-info/
+.eggs/
+*.spec
+coverage.xml
+
+# Project-local documents and generated paper output
+PPT paper/
+doc.txt
