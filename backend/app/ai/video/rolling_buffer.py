@@ -7,7 +7,7 @@ import threading
 import copy
 import time
 from collections import deque
-from typing import List, Optional
+from typing import Dict, List, Optional
 from dataclasses import dataclass
 
 from app.ai.video.frame import Frame
@@ -28,6 +28,9 @@ class RollingOriginalBuffer:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._frames: deque[Frame] = deque()
+        # event_id -> frame_id -> Frame; pinned frames survive rolling eviction.
+        self._pinned_events: Dict[str, Dict[int, Frame]] = {}
+        self._pin_start_times: Dict[str, float] = {}
         self._closed = False
         # For quick stats
         self._total_added = 0
@@ -54,6 +57,10 @@ class RollingOriginalBuffer:
         with self._lock:
             self._frames.append(stored)
             self._total_added += 1
+            # Keep qualifying frames for any event currently being preserved.
+            for event_id, start_time in self._pin_start_times.items():
+                if stored.timestamp >= start_time:
+                    self._pinned_events[event_id][stored.frame_id] = stored
             # Evict old frames time-based: keep frames where newest.timestamp - oldest.timestamp <= retention
             # Use stored's timestamp as newest
             newest_ts = stored.timestamp
@@ -72,19 +79,52 @@ class RollingOriginalBuffer:
         Thread-safe.
         """
         with self._lock:
-            result = [f for f in self._frames if start_time <= f.timestamp <= end_time]
-            return list(result)
+            merged = {f.frame_id: f for f in self._frames}
+            for event_frames in self._pinned_events.values():
+                merged.update(event_frames)
+            result = [f for f in merged.values() if start_time <= f.timestamp <= end_time]
+            return sorted(result, key=lambda f: (f.timestamp, f.frame_id))
+
+    def pin_event(self, event_id: str, start_time: float) -> int:
+        """Preserve existing and future frames from start_time until release_event()."""
+        key = str(event_id)
+        if not key:
+            raise ValueError("event_id must not be empty")
+        start_time = float(start_time)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Cannot pin frames after buffer completion")
+            previous = self._pin_start_times.get(key)
+            earliest = min(previous, start_time) if previous is not None else start_time
+            self._pin_start_times[key] = earliest
+            frames = self._pinned_events.setdefault(key, {})
+            for frame in self._frames:
+                if frame.timestamp >= earliest:
+                    frames[frame.frame_id] = frame
+            return len(frames)
+
+    def release_event(self, event_id: str) -> int:
+        """Release retained frames for a completed evidence event."""
+        key = str(event_id)
+        with self._lock:
+            frames = self._pinned_events.pop(key, {})
+            self._pin_start_times.pop(key, None)
+            return len(frames)
 
     def update_frame_metadata(self, frame_id: int, values: dict) -> bool:
         """Attach analysis results to an already buffered source frame."""
         with self._lock:
-            for frame in self._frames:
+            found = False
+            merged = {id(frame): frame for frame in self._frames}
+            for event_frames in self._pinned_events.values():
+                merged.update({id(frame): frame for frame in event_frames.values()})
+            for frame in merged.values():
                 if frame.frame_id == frame_id:
                     if frame.metadata is None:
                         frame.metadata = {}
                     frame.metadata.update(values)
-                    return True
-        return False
+                    found = True
+            return found
 
     def get_all(self) -> List[Frame]:
         with self._lock:
@@ -130,6 +170,8 @@ class RollingOriginalBuffer:
     def clear(self) -> None:
         with self._lock:
             self._frames.clear()
+            self._pinned_events.clear()
+            self._pin_start_times.clear()
 
     def total_added(self) -> int:
         with self._lock:

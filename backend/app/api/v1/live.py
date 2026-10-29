@@ -1,13 +1,11 @@
-"""
+﻿"""
 Live Exam API - Phase 9
 Real-time AI state from the REAL frozen pipeline (no synthetic events).
-
 Pipeline per frame (frozen thresholds, no AI changes):
   VideoManager(OpenCVCapture) -> YOLODetector(0.20/0.65) -> TrackingManager
   -> BehaviorFusion (movement from tracker + pose_history when available,
      gaze/hands/objects explicitly unavailable) -> RuleEngine.evaluate
   -> ViolationService.register_event + EvidenceManager (background thread)
-
 Frontend receives lightweight JSON (boxes/IDs/confidence/events);
 video is delivered separately via /api/v1/video/samples/{id}.
 """
@@ -19,12 +17,10 @@ import threading
 import time
 import uuid
 from typing import Optional
-
 import cv2
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
-
 from app.ai.behavior.fusion import BehaviorFusion
 from app.ai.behavior.schemas import BodyPoseObservation, HeadPoseObservation, MovementObservation
 from app.ai.detector.manager import DetectionManager
@@ -35,36 +31,27 @@ from app.ai.video.manager import VideoManager
 from app.ai.video.rolling_buffer import RollingOriginalBuffer
 from app.api.v1.live_overlay import count_active_violations
 from app.core.logger import app_logger
-from app.services.evidence_manager import EvidenceManager
+from app.services.evidence_manager import EvidenceManager, _get_event_interval
 from app.config.settings import settings
 from app.services.rule_engine import EventStatus, RuleEngine
 from app.services.temporal_history import TemporalHistory
 from app.services.violation_service import violation_service
-
 router = APIRouter(prefix="/live", tags=["Live Exam"])
-
 try:
     _proj_root = pathlib.Path(__file__).resolve().parents[4]
     _cand = _proj_root / "sample_clips"
     SAMPLE_DIR = _cand if _cand.exists() else pathlib.Path("sample_clips")
 except Exception:
     SAMPLE_DIR = pathlib.Path("sample_clips")
-
 live_sessions: dict[str, dict] = {}
 live_lock = threading.Lock()
-
-
 def _get_live_session(session_id: str):
     with live_lock:
         return live_sessions.get(session_id)
-
-
 class LiveSessionStartRequest(BaseModel):
     video_id: str
     session_name: Optional[str] = None
     max_frames: Optional[int] = None
-
-
 class LiveSessionStartResponse(BaseModel):
     session_id: str
     stream_url: str
@@ -73,8 +60,6 @@ class LiveSessionStartResponse(BaseModel):
     processed_video_url: str
     total_frames: Optional[int] = None
     message: str
-
-
 class StudentTrackState(BaseModel):
     track_id: int
     bbox: list[float]
@@ -100,11 +85,11 @@ class StudentTrackState(BaseModel):
     left_wrist_pos: Optional[list[float]] = None
     right_wrist_status: str = "UNKNOWN"
     right_wrist_pos: Optional[list[float]] = None
+    desk_id: Optional[int] = None
+    desk_rule_status: str = "UNKNOWN"
+    desk_wrist_duration: float = 0.0
     violation_active: bool = False
     active_violations: list[str] = []
-
-
-
 class ViolationEvent(BaseModel):
     event_id: str
     student_id: int
@@ -118,8 +103,6 @@ class ViolationEvent(BaseModel):
     timestamp: float
     reason: str
     supporting_features: dict = {}
-
-
 class LiveSessionStatus(BaseModel):
     session_id: str
     video_id: str
@@ -133,10 +116,9 @@ class LiveSessionStatus(BaseModel):
     video_width: int = 0
     video_height: int = 0
     processing_latency_ms: float = 0.0
+    end_to_end_fps: float = 0.0
     frames_processed: int = 0
     total_frames: Optional[int] = None
-
-
 class LiveAIState(BaseModel):
     frame_id: int
     timestamp: float
@@ -147,8 +129,6 @@ class LiveAIState(BaseModel):
     video_width: int = 0
     video_height: int = 0
     processing_latency_ms: float = 0.0
-
-
 def _event_to_violation(ev) -> dict:
     sev = getattr(ev.severity, "value", str(ev.severity)) if getattr(ev, "severity", None) is not None else "medium"
     st = getattr(ev.status, "value", str(ev.status)) if getattr(ev, "status", None) is not None else "active"
@@ -186,13 +166,13 @@ def _event_to_violation(ev) -> dict:
         "reason": str(reason or f"{ev.rule_id} for StudentTrack #{ev.student_id}"),
         "supporting_features": dict(supporting or {}),
     }
-
-
 def _trigger_evidence_async(buffer: RollingOriginalBuffer, event, session_id: str, source_id: str, student_snapshot: Optional[dict] = None):
+    event_id = str(getattr(event, "event_id", ""))
+
     def _run():
         try:
-            # Wait for the requested amount of media time, which may take longer
-            # than wall-clock post_seconds when inference is slower than the clip.
+            # Evidence is generated only after the event has ended. The buffer
+            # pin protects pre-event and activity frames while the post-window arrives.
             mgr = EvidenceManager(buffer, base_output_dir="clips/evidence", wait_timeout_seconds=120.0)
             mgr.create_evidence(
                 event,
@@ -204,11 +184,17 @@ def _trigger_evidence_async(buffer: RollingOriginalBuffer, event, session_id: st
                 crop_padding_ratio=0.25,
             )
         except Exception as e:
-            app_logger.warning(f"Live evidence failed for {event.event_id}: {e}")
-    t = threading.Thread(target=_run, daemon=True)
+            app_logger.warning(f"Live evidence failed for {event_id}: {e}")
+        finally:
+            if event_id:
+                try:
+                    buffer.release_event(event_id)
+                except Exception as exc:
+                    app_logger.warning(f"Could not release evidence pin {event_id}: {exc}")
+
+    t = threading.Thread(target=_run, name=f"evidence-{event_id[:8]}", daemon=True)
     t.start()
-
-
+    return t
 def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[int], video_id: str):
     sess = _get_live_session(session_id)
     if not sess:
@@ -224,7 +210,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
     rule_engine = RuleEngine()
     fusion = BehaviorFusion()
     temporal = TemporalHistory(max_size=10, max_duration_seconds=10.0)
-
     if not video.start():
         with live_lock:
             if session_id in live_sessions:
@@ -245,7 +230,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
         except Exception:
             pass
         return
-
     time.sleep(0.2)
     with live_lock:
         cur = live_sessions.get(session_id)
@@ -273,24 +257,50 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                 cur["running"] = False
                 cur["completed"] = True
         return
-
     prev_centers: dict[int, tuple[float, float, float]] = {}
     frames_ok = 0
     pending_frame_detection = None
+    # Performance diagnostics: completed-frame throughput.
+    throughput_window_start = time.perf_counter()
+    throughput_window_frames = 0
+    evidence_primary_rules = {"HANDS_OFF_DESK", "PEEPING", "ITEM_EXCHANGE", "PHONE_DETECTED"}
+    pinned_event_ids: set[str] = set()
+    finalized_event_ids: set[str] = set()
+    event_snapshots: dict[str, dict] = {}
+    evidence_threads: list[threading.Thread] = []
+
+    def _queue_completed_evidence(completed_events) -> None:
+        for completed in completed_events:
+            event_id = str(getattr(completed, "event_id", ""))
+            if not event_id or event_id in finalized_event_ids:
+                continue
+            finalized_event_ids.add(event_id)
+            rule_id = str(getattr(completed, "rule_id", ""))
+            if rule_id not in evidence_primary_rules:
+                # Legacy alias events are persisted but do not create duplicate clips.
+                continue
+            snapshot = event_snapshots.get(event_id)
+            evidence_threads.append(
+                _trigger_evidence_async(
+                    evidence_buffer, completed, session_id, video_id, snapshot
+                )
+            )
     annotated_writer = None
     annotated_width = 0
     annotated_height = 0
     annotated_path = pathlib.Path(sess["processed_video_path"])
     try:
         while True:
-            with live_lock:
-                cur = live_sessions.get(session_id)
-                if not cur or not cur.get("running", True):
-                    break
+            # Process a frame already removed from the capture queue before
+            # honoring manual shutdown. Do not fetch new frames after stop.
             if pending_frame_detection is not None:
                 f, dets, inference_ms = pending_frame_detection
                 pending_frame_detection = None
             else:
+                with live_lock:
+                    cur = live_sessions.get(session_id)
+                    if not cur or not cur.get("running", True):
+                        break
                 f = video.read()
                 if f is None:
                     try:
@@ -300,7 +310,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                         break
                     time.sleep(0.005)
                     continue
-
                 # Fill a two-frame inference batch, waiting briefly for the capture
                 # thread while preserving all frames and their original order.
                 batch_frames = [f]
@@ -317,7 +326,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                         break
                     else:
                         time.sleep(0.002)
-
                 t0 = time.perf_counter()
                 try:
                     batch_detections = detector.detect_batch(batch_frames)
@@ -344,9 +352,8 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                 evidence_buffer.update_frame_metadata(int(f.frame_id), {"student_boxes": student_boxes})
             except Exception as e:
                 app_logger.debug(f"Could not attach track boxes to evidence frame {f.frame_id}: {e}")
-            inference_ms = (time.perf_counter() - t0) * 1000.0
+            
             frames_ok += 1
-
             students: list[dict] = []
             frame_violations: list[dict] = []
             try:
@@ -543,7 +550,15 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                         if state_name == "confirmed":
                             try:
                                 # Pass full frame beh_states for ITEM_EXCHANGE, phones=[] for now (phone detector disabled)
-                                events = rule_engine.evaluate(beh_state, timestamp=float(f.timestamp), frame_id=int(f.frame_id), students=_frame_beh_states, phones=[])
+                                events = rule_engine.evaluate(
+                                    beh_state,
+                                    timestamp=float(f.timestamp),
+                                    frame_id=int(f.frame_id),
+                                    students=_frame_beh_states,
+                                    phones=[],
+                                    frame_width=int(f.image.shape[1]) if f.image is not None else None,
+                                    frame_height=int(f.image.shape[0]) if f.image is not None else None,
+                                )
                             except Exception as e:
                                 app_logger.warning(f"RuleEngine failed track {t.track_id}: {e}")
                                 events = []
@@ -562,8 +577,10 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                                     registered = False
                                 vdict = _event_to_violation(ev)
                                 frame_violations.append(vdict)
-                                if registered:
-                                    snapshot = {
+                                event_key = str(getattr(ev, "event_id", ""))
+                                event_rule = str(getattr(ev, "rule_id", ""))
+                                if registered and ev_status == "active":
+                                    event_snapshots[event_key] = {
                                         "student_id": int(t.track_id),
                                         "state": state_name,
                                         "head_direction": head_dir or "UNKNOWN",
@@ -573,7 +590,19 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                                         "right_wrist_status": getattr(beh_state, "right_wrist_status", "UNKNOWN") or "UNKNOWN",
                                         "active_violations": [str(active.rule_id) for active in events],
                                     }
-                                    _trigger_evidence_async(evidence_buffer, ev, session_id, video_id, snapshot)
+                                if ev_status == "active" and event_rule in evidence_primary_rules and event_key and event_key not in pinned_event_ids:
+                                    try:
+                                        event_start, _ = _get_event_interval(ev)
+                                        pin_start = float(event_start) - float(settings.EVIDENCE_PRE_SECONDS)
+                                        evidence_buffer.pin_event(event_key, pin_start)
+                                        pinned_event_ids.add(event_key)
+                                    except Exception as exc:
+                                        app_logger.warning(f"Could not pin pre-event frames for {event_key}: {exc}")
+                    # Completed event objects carry their final end timestamp/frame.
+                    try:
+                        _queue_completed_evidence(rule_engine.get_completed_events())
+                    except Exception as exc:
+                        app_logger.warning(f"Could not queue completed evidence: {exc}")
                     # Check active events
                     try:
                         for act_ev in rule_engine.get_active_events():
@@ -619,6 +648,8 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                         pass
                     lw_status = beh_state.left_wrist_status if beh_state else "UNKNOWN"
                     rw_status = beh_state.right_wrist_status if beh_state else "UNKNOWN"
+                    desk_id_value = rule_engine.get_student_desk_id(int(t.track_id))
+                    desk_status_value = rule_engine.get_student_desk_status(int(t.track_id))
                     students.append({
                         "track_id": int(t.track_id),
                         "bbox": [x1, y1, x2, y2],
@@ -646,6 +677,9 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                         "right_wrist_status": rw_status,
                         "right_wrist_pos": list(rw_kpt) if rw_kpt else None,
                         "right_wrist_duration": right_w_dur,
+                        "desk_id": desk_id_value,
+                        "desk_rule_status": desk_status_value,
+                        "desk_wrist_duration": left_w_dur,
                         "violation_active": violation_active,
                         "active_violations": track_active_events,
                     })
@@ -678,7 +712,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                             cur["video_height"] = int(f.image.shape[0])
                     except Exception:
                         pass
-
             # Push Live Annotated JPEG for frontend MJPEG stream (red boxes for violations, head direction, HUD)
             try:
                 with live_lock:
@@ -687,7 +720,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                 if q is not None and f.image is not None:
                     disp = f.image.copy()
                     h_img, w_img = disp.shape[:2]
-
                     # Draw per-student bounding boxes, ID badges, head direction, wrists, and malpractice banners
                     for student_info in students:
                         s_id = student_info.get("track_id", "?")
@@ -696,7 +728,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                         s_state = student_info.get("state", "CONFIRMED")
                         has_violation = student_info.get("violation_active", False)
                         active_viols = student_info.get("active_violations", [])
-
                         # Color: BOLD RED for active violation, GREEN for confirmed, YELLOW for tentative
                         if has_violation:
                             box_color = (0, 0, 255)     # RED
@@ -707,16 +738,13 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                         else:
                             box_color = (0, 255, 255)   # YELLOW
                             thickness = 1
-
                         # Draw Bounding Box
                         cv2.rectangle(disp, (bx1, by1), (bx2, by2), box_color, thickness)
-
                         # Draw Student ID Header Box
                         id_text = f"Student #{s_id}"
                         cv2.rectangle(disp, (bx1, max(0, by1 - 25)), (bx1 + 110, by1), box_color, -1)
                         text_color = (255, 255, 255) if box_color == (0, 0, 255) else (0, 0, 0)
                         cv2.putText(disp, id_text, (bx1 + 5, max(12, by1 - 7)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, text_color, 1, cv2.LINE_AA)
-
                         # Draw Head Direction Badge
                         head_dir = student_info.get("head_direction", "CENTER")
                         head_yaw = student_info.get("head_yaw", None)
@@ -725,7 +753,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                             head_label = f"HEAD: {head_dir}{yaw_str}"
                             dir_color = (255, 100, 0) if head_dir == "LEFT" else (0, 100, 255) if head_dir == "RIGHT" else (0, 220, 0)
                             cv2.putText(disp, head_label, (bx1, max(30, by1 - 32)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, dir_color, 2, cv2.LINE_AA)
-
                         # Draw Wrists if positions available
                         lw_pos = student_info.get("left_wrist_pos")
                         rw_pos = student_info.get("right_wrist_pos")
@@ -737,7 +764,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                             wx, wy = int(rw_pos[0]), int(rw_pos[1])
                             cv2.circle(disp, (wx, wy), 6, (255, 255, 255), -1)
                             cv2.circle(disp, (wx, wy), 4, (0, 255, 255), -1)
-
                         # Draw Active Malpractice Banner under box
                         if has_violation:
                             viols_to_draw = active_viols if active_viols else ["MALPRACTICE DETECTED"]
@@ -748,35 +774,34 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                                     e_type = ev.get("event_type") or ev.get("rule_id") or "MALPRACTICE"
                                 else:
                                     e_type = getattr(ev, "event_type", getattr(ev, "rule_id", "MALPRACTICE"))
-                                
                                 e_type_clean = str(e_type).replace("_", " ").upper()
                                 viol_text = f"MALPRACTICE: {e_type_clean}"
                                 banner_y = min(h_img - 10, by2 + 20 + idx * 22)
                                 t_size = cv2.getTextSize(viol_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0]
                                 cv2.rectangle(disp, (bx1, banner_y - 15), (bx1 + t_size[0] + 10, banner_y + 5), (0, 0, 200), -1)
                                 cv2.putText(disp, viol_text, (bx1 + 5, banner_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
-
                     # Render Top HUD Bar (matching demo visualizer)
                     hud_h = 55
                     overlay = disp.copy()
                     cv2.rectangle(overlay, (0, 0), (w_img, hud_h), (20, 20, 20), -1)
                     disp = cv2.addWeighted(overlay, 0.75, disp, 0.25, 0)
                     cv2.line(disp, (0, hud_h), (w_img, hud_h), (0, 255, 255), 1)
-
                     # Derive this from the same data used for the boxes and banners.
                     all_active_cnt = count_active_violations(students)
-                    cv2.putText(disp, "ExamInvigilationAI — LIVE AI STREAM", (15, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
+                    cv2.putText(disp, "ExamInvigilationAI â€” LIVE AI STREAM", (15, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
                     cv2.putText(disp, f"Frame: {f.frame_id} | FPS: {fps_val:.1f}", (15, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
-
                     conf_count = len([s for s in students if s.get("state") == "CONFIRMED"])
                     cv2.putText(disp, f"Students Tracked: {conf_count}", (340, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
-                    cv2.putText(disp, "Rule Engine: ACTIVE (3s Head / 2s Wrist)", (340, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
-
+                    cv2.putText(
+                        disp,
+                        f"Rule Engine: ACTIVE (Head {settings.HEAD_TURN_DURATION_SECONDS:g}s / Desk {settings.WRIST_OUTSIDE_WARNING_SECONDS:g}-{settings.WRIST_OUTSIDE_CONFIRM_SECONDS:g}s)",
+                        (340, 46),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA,
+                    )
                     viol_bg_col = (0, 0, 180) if all_active_cnt > 0 else (0, 120, 0)
                     cv2.rectangle(disp, (w_img - 280, 8), (w_img - 15, 48), viol_bg_col, -1)
                     cv2.rectangle(disp, (w_img - 280, 8), (w_img - 15, 48), (255, 255, 255), 1)
                     cv2.putText(disp, f"ACTIVE VIOLATIONS: {all_active_cnt}", (w_img - 270, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
-
                     # Record every annotated full-resolution frame into one browser-playable
                     # video. The live JSON/status path remains lightweight; the final video
                     # becomes available after the encoder is cleanly finalized.
@@ -804,19 +829,25 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                             cur = live_sessions.get(session_id)
                             if cur is not None:
                                 cur["processed_video_codec"] = codec
-
                     encoded_frame = disp
                     if encoded_frame.shape[1] != annotated_width or encoded_frame.shape[0] != annotated_height:
                         encoded_frame = cv2.resize(encoded_frame, (annotated_width, annotated_height))
                     annotated_writer.write(encoded_frame)
-
-                    try:
-                        if disp.shape[1] > 960:
-                            sc = 960.0 / float(disp.shape[1])
-                            disp = cv2.resize(disp, (960, int(disp.shape[0] * sc)))
-                    except Exception:
-                        pass
-                    ok, jpeg = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    # Keep the live inspection stream at the annotated source
+                    # resolution. The previous 960px cap made student IDs,
+                    # bounding boxes, pose keypoints, and violation text too
+                    # small to verify manually in the browser.
+                    #
+                    # We deliberately do NOT resize `disp` here. The full-
+                    # resolution annotated frame has already been produced and
+                    # is also used by the processed-video writer above.
+                    # JPEG quality 92 gives substantially clearer text/edges
+                    # while remaining practical for a local manual-review UI.
+                    ok, jpeg = cv2.imencode(
+                        ".jpg",
+                        disp,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), 92],
+                    )
                     if ok:
                         try:
                             q.put_nowait(jpeg.tobytes())
@@ -831,9 +862,29 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                                 pass
             except Exception as e:
                 app_logger.warning(f"Live JPEG push failed: {e}")
-
             if max_frames is not None and frames_ok >= max_frames:
                 break
+            # Measure end-to-end throughput after frame processing and output work.
+            throughput_window_frames += 1
+            throughput_elapsed = time.perf_counter() - throughput_window_start
+
+            if throughput_elapsed >= 5.0:
+                throughput_fps = throughput_window_frames / throughput_elapsed
+
+                with live_lock:
+                    cur = live_sessions.get(session_id)
+                    if cur is not None:
+                        cur["end_to_end_fps"] = round(throughput_fps, 3)
+
+                app_logger.info(
+                    f"Live throughput | session={session_id} | "
+                    f"fps={throughput_fps:.3f} | "
+                    f"frames={throughput_window_frames} | "
+                    f"window={throughput_elapsed:.2f}s"
+                )
+
+                throughput_window_start = time.perf_counter()
+                throughput_window_frames = 0
             time.sleep(0.005)
     except Exception as e:
         app_logger.exception(f"Live worker error: {e}")
@@ -853,6 +904,14 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
             except Exception as e:
                 app_logger.warning(f"Could not finalize annotated video for {session_id}: {e}")
         try:
+            # Finalize active events at the last processed source frame.
+            last_timestamp = float(sess.get("timestamp", time.time()))
+            last_frame = int(sess.get("frame_id", 0))
+            rule_engine.finalize_active_events(last_timestamp, last_frame)
+            _queue_completed_evidence(rule_engine.get_completed_events())
+        except Exception as exc:
+            app_logger.warning(f"Could not finalize evidence events at session end: {exc}")
+        try:
             video.stop()
         except Exception:
             pass
@@ -861,9 +920,15 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
         except Exception:
             pass
         try:
+            # Closing the buffer wakes evidence writers; pinned frames remain readable.
             evidence_buffer.mark_complete()
         except Exception:
             pass
+        for evidence_thread in list(evidence_threads):
+            try:
+                evidence_thread.join(timeout=125.0)
+            except Exception:
+                pass
         with live_lock:
             if session_id in live_sessions:
                 if live_sessions[session_id].get("state") == "stopping":
@@ -872,8 +937,6 @@ def _live_worker(clip_path: pathlib.Path, session_id: str, max_frames: Optional[
                     live_sessions[session_id]["state"] = "completed"
                 live_sessions[session_id]["running"] = False
                 live_sessions[session_id]["completed"] = True
-
-
 @router.post("/start", response_model=LiveSessionStartResponse, summary="Start live exam session")
 async def start_live_exam(req: LiveSessionStartRequest):
     video_id = (req.video_id or "").strip()
@@ -936,8 +999,6 @@ async def start_live_exam(req: LiveSessionStartRequest):
         total_frames=total_frames,
         message=f"Live exam started for {video_id} session {session_id}",
     )
-
-
 @router.get("/{session_id}/processed-video", summary="Get the fully annotated analysis video")
 async def get_processed_video(session_id: str):
     if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
@@ -954,8 +1015,6 @@ async def get_processed_video(session_id: str):
     if path.parent != expected_dir or not path.is_file():
         raise HTTPException(status_code=404, detail="Annotated video is unavailable")
     return FileResponse(path, media_type="video/mp4", filename=f"exam-analysis-{session_id}.mp4")
-
-
 @router.get("/{session_id}/stream", summary="Live MJPEG stream (annotated, real boxes)")
 async def live_stream(session_id: str):
     if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
@@ -963,7 +1022,6 @@ async def live_stream(session_id: str):
     sess = _get_live_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
-
     async def gen():
         while True:
             sess_cur = _get_live_session(session_id)
@@ -978,10 +1036,7 @@ async def live_stream(session_id: str):
                 continue
             except Exception:
                 break
-
     return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
-
-
 @router.get("/{session_id}/state", response_model=LiveAIState, summary="Get current lightweight AI state")
 async def get_live_state(session_id: str):
     if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
@@ -1000,8 +1055,6 @@ async def get_live_state(session_id: str):
         video_height=int(sess.get("video_height", 0)),
         processing_latency_ms=float(sess.get("processing_latency_ms", 0.0)),
     )
-
-
 @router.get("/{session_id}/status", response_model=LiveSessionStatus, summary="Get live session status")
 async def live_status(session_id: str):
     if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
@@ -1016,6 +1069,7 @@ async def live_status(session_id: str):
         frame_id=int(sess.get("frame_id", 0)),
         timestamp=float(sess.get("timestamp", time.time())),
         fps=float(sess.get("fps", 0.0)),
+        end_to_end_fps=float(sess.get("end_to_end_fps", 0.0)),
         processing_fps=float(sess.get("processing_fps", 0.0)),
         students=[StudentTrackState(**s) for s in sess.get("students", [])],
         violations=[ViolationEvent(**v) for v in sess.get("violations", [])],
@@ -1025,8 +1079,6 @@ async def live_status(session_id: str):
         frames_processed=int(sess.get("frames_processed", 0)),
         total_frames=sess.get("total_frames"),
     )
-
-
 @router.delete("/{session_id}", summary="Stop live exam session")
 async def stop_live(session_id: str):
     if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
@@ -1041,3 +1093,4 @@ async def stop_live(session_id: str):
             sess["state"] = "stopping"
             state = "stopping"
     return {"message": f"Session {session_id} {state}", "state": state}
+

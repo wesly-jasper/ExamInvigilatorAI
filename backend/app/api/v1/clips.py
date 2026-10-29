@@ -13,6 +13,12 @@ import cv2
 from fastapi import APIRouter, Query, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import Query, HTTPException
+from fastapi.responses import FileResponse
 
 from app.services.violation_service import violation_service
 from app.services.rule_engine import MalpracticeEvent, EventStatus, Severity
@@ -593,4 +599,148 @@ async def process_clip(req: ProcessRequest):
         violations_created=violations_created,
         preview_url=preview_url,
         message=f"Processed {frames_ok} frames from {clip_name}, created {len(violations_created)} violation(s) in session {session_id}",
+    )
+@router.get("/history")
+def list_historical_evidence(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    """List evidence clips saved on disk, including older unregistered events."""
+    from app.services.violation_service import violation_service
+
+    base_dir = Path(violation_service.base_dir).resolve()
+    if not base_dir.is_dir():
+        return {"items": [], "total": 0, "limit": limit, "offset": offset}
+
+    items = []
+
+    try:
+        session_dirs = list(base_dir.iterdir())
+    except OSError:
+        raise HTTPException(status_code=500, detail="Unable to scan evidence storage")
+
+    for session_dir in session_dirs:
+        if not session_dir.is_dir():
+            continue
+
+        try:
+            session_dir.resolve().relative_to(base_dir)
+        except (ValueError, OSError):
+            continue
+
+        try:
+            event_dirs = list(session_dir.iterdir())
+        except OSError:
+            continue
+
+        for event_dir in event_dirs:
+            if not event_dir.is_dir():
+                continue
+
+            try:
+                event_dir.resolve().relative_to(base_dir)
+            except (ValueError, OSError):
+                continue
+
+            video_path = event_dir / "original_evidence.mp4"
+            metadata_path = event_dir / "metadata.json"
+
+            video_exists = video_path.is_file()
+            metadata_exists = metadata_path.is_file()
+
+            # Ignore preview files and unrelated directories.
+            if not video_exists and not metadata_exists:
+                continue
+
+            metadata = None
+            if metadata_exists:
+                try:
+                    with metadata_path.open("r", encoding="utf-8") as handle:
+                        loaded = json.load(handle)
+                    if isinstance(loaded, dict):
+                        metadata = loaded
+                except (OSError, ValueError):
+                    metadata = None
+
+            try:
+                modified_at = max(
+                    path.stat().st_mtime
+                    for path in (video_path, metadata_path)
+                    if path.is_file()
+                )
+                created_at = datetime.fromtimestamp(
+                    modified_at, tz=timezone.utc
+                ).isoformat()
+            except (OSError, ValueError):
+                created_at = None
+                modified_at = 0
+
+            items.append({
+                "event_id": event_dir.name,
+                "session_id": session_dir.name,
+                "video_exists": video_exists,
+                "metadata_exists": metadata_exists,
+                "video_url": (
+                    f"/api/v1/clips/history/"
+                    f"{session_dir.name}/{event_dir.name}/video"
+                    if video_exists else None
+                ),
+                "metadata": metadata,
+                "created_at": created_at,
+                "_sort_time": modified_at,
+            })
+
+    # Newest evidence first; deterministic tie-breaking.
+    items.sort(
+        key=lambda item: (item["_sort_time"], item["event_id"]),
+        reverse=True,
+    )
+    total = len(items)
+    page = items[offset:offset + limit]
+
+    for item in page:
+        item.pop("_sort_time", None)
+
+    return {
+        "items": page,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/history/{session_id}/{event_id}/video")
+def get_historical_evidence_video(session_id: str, event_id: str):
+    """Serve a saved evidence video without requiring a database event."""
+    from app.services.violation_service import violation_service
+
+    # Only accept single path segments.
+    for value in (session_id, event_id):
+        if (
+            not value
+            or value in {".", ".."}
+            or "/" in value
+            or "\\" in value
+        ):
+            raise HTTPException(status_code=400, detail="Invalid evidence identifier")
+
+    base_dir = Path(violation_service.base_dir).resolve()
+    video_path = (
+        base_dir / session_id / event_id / "original_evidence.mp4"
+    ).resolve()
+
+    try:
+        video_path.relative_to(base_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid evidence path")
+
+    if not video_path.is_file():
+        raise HTTPException(status_code=404, detail="Evidence video not found")
+
+    return FileResponse(
+        path=video_path,
+        media_type="video/mp4",
+        filename="evidence.mp4",
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-cache"},
     )

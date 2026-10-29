@@ -1,3 +1,4 @@
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,42 +18,42 @@ class Settings(BaseSettings):
     YOLO_VERBOSE: bool = False
     YOLO_POSE: bool = True
 
-    # Diagnostic mode (temporary, for duplicate/merged-person diagnosis)
     DIAGNOSTIC_MODE: bool = False
     DIAGNOSTIC_START_FRAME: int = 1
     DIAGNOSTIC_END_FRAME: int = 500
     DIAGNOSTIC_LOG_PATH: str = "backend/logs/tracking_diagnostic.log"
 
-    # Phase 7 Evidence Capture
-    EVIDENCE_PRE_SECONDS: float = 2.0
-    EVIDENCE_POST_SECONDS: float = 2.0
-    # Hold pre-roll + the longest current rule interval (4s) so the live
-    # evidence writer can retain the requested pre-event frames while it waits
-    # for the post-event window.
-    EVIDENCE_BUFFER_SECONDS: float = 6.0
+    EVIDENCE_PRE_SECONDS: float = 5.0
+    EVIDENCE_POST_SECONDS: float = 5.0
 
-    # Phase 9.1 Rules Configuration
-    HEAD_YAW_THRESHOLD: float = 20.0  # degrees (legacy yaw, kept for classify_direction compat)
-    HEAD_OFFSET_THRESHOLD: float = 0.20  # normalized nose offset (inter-eye/ear) for YOLO-keypoint geometry LEFT/RIGHT
-    HEAD_TURN_DURATION_SECONDS: float = 2.0  # seconds continuous persistence
+    # Retain the latest 20 seconds of frames in the rolling buffer.
+    EVIDENCE_BUFFER_SECONDS: float = 20.0
+
+    HEAD_YAW_THRESHOLD: float = 20.0
+    HEAD_OFFSET_THRESHOLD: float = 0.20
+    HEAD_TURN_DURATION_SECONDS: float = 2.0
     HEAD_TURN_UNKNOWN_GRACE_SECONDS: float = 0.5
-    WRIST_OUTSIDE_DURATION_SECONDS: float = 2.0  # seconds continuous persistence
+
+    WRIST_OUTSIDE_DURATION_SECONDS: float = 2.0
     WRIST_CONFIDENCE_THRESHOLD: float = 0.30
 
-    # MediaPipe 3D Head Pose (solvePnP) — true yaw/pitch/roll, ~3ms per face
+    DESK_CALIBRATION_WIDTH: int = 640
+    DESK_CALIBRATION_HEIGHT: int = 480
+    WRIST_OUTSIDE_WARNING_SECONDS: float = 5.0
+    WRIST_OUTSIDE_CONFIRM_SECONDS: float = 10.0
+
     MEDIAPIPE_HEAD_POSE_ENABLED: bool = True
     MEDIAPIPE_MIN_DETECTION_CONFIDENCE: float = 0.5
     MEDIAPIPE_MIN_TRACKING_CONFIDENCE: float = 0.5
-    MEDIAPIPE_FACE_CROP_PADDING: int = 20  # pixels padding around face ROI
+    MEDIAPIPE_FACE_CROP_PADDING: int = 20
 
-    # Body Orientation Estimator (weighted keypoint fusion)
     ORIENTATION_ENABLED: bool = True
-    ORIENTATION_HISTORY_SIZE: int = 7  # temporal smoothing window (majority vote)
-    ORIENTATION_LEFT_RIGHT_THRESHOLD: float = 0.28  # weighted score threshold for LEFT/RIGHT
-    ORIENTATION_DOWN_THRESHOLD: float = 0.22  # nose-below-eyes ratio for DOWN detection
-    ORIENTATION_BODY_WEIGHT: float = 0.35  # weight for body (nose vs shoulder center) signal
-    ORIENTATION_EYE_WEIGHT: float = 0.40  # weight for eye asymmetry signal
-    ORIENTATION_EAR_WEIGHT: float = 0.25  # weight for ear asymmetry signal
+    ORIENTATION_HISTORY_SIZE: int = 7
+    ORIENTATION_LEFT_RIGHT_THRESHOLD: float = 0.28
+    ORIENTATION_DOWN_THRESHOLD: float = 0.22
+    ORIENTATION_BODY_WEIGHT: float = 0.35
+    ORIENTATION_EYE_WEIGHT: float = 0.40
+    ORIENTATION_EAR_WEIGHT: float = 0.25
 
     model_config = SettingsConfigDict(
         env_file=".env",

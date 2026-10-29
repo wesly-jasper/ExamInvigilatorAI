@@ -12,11 +12,13 @@ class VideoEngine:
     Production-grade video engine.
 
     Responsibilities:
-    - Run background capture thread
-    - Maintain latest frame queue
-    - Convert raw OpenCV frames into Frame objects
-    - Calculate FPS
-    - Phase 7: also feed RollingOriginalBuffer at ingestion (original frames before queue)
+    - Run a background capture thread.
+    - Maintain a frame queue for downstream processing.
+    - Convert raw OpenCV frames into Frame objects.
+    - Calculate FPS.
+    - Feed original frames into the rolling evidence buffer.
+    - Use media-timeline timestamps for prerecorded video files.
+    - Use wall-clock timestamps for live camera sources.
     """
 
     def __init__(
@@ -30,56 +32,81 @@ class VideoEngine:
         self.source = source
         self.source_id = source_id
 
-        # Larger queue prevents capture thread blocking when detector is slow
-        # For smooth playback we keep buffer; display at capture FPS while detector lags
+        # Preserve the existing queue behavior.
         self.frame_queue = queue.Queue(maxsize=queue_size)
 
         self.running = False
-
         self.thread = None
-
         self.frame_id = 0
 
         self.previous_time = time.perf_counter()
-        # Smoothed FPS (EMA) for stable display
         self._fps_ema = 30.0
 
-        # Phase 7: rolling original evidence buffer (stores ORIGINAL frames at ingestion)
-        # Separate from processing queue; retains 3.0s by default
+        # Original frames are buffered before entering the processing queue.
         self.evidence_buffer = evidence_buffer
         self.preserve_all_frames = preserve_all_frames
 
+        # Video timing configuration.
+        self.native_fps = 30.0
+        self.is_video_file = False
+        self.timestamp_origin = None
+
     def start(self) -> bool:
+        """Open the source and start the capture thread."""
 
         if not self.source.open():
             return False
 
-        # Try to get native video FPS for correct throttling (file only)
+        # Reset per-run state.
+        self.frame_id = 0
+        self.previous_time = time.perf_counter()
+        self._fps_ema = 30.0
+
         self.native_fps = 30.0
-        try:
-            cap = getattr(self.source, "capture", None)
-            if cap is not None:
-                native = cap.get(5)  # CAP_PROP_FPS
-                if native and 1 < native < 240:
-                    self.native_fps = float(native)
-        except Exception:
-            pass
+        self.is_video_file = False
+
+        cap = getattr(self.source, "capture", None)
+
+        # Read source properties after opening the source.
+        if cap is not None:
+            try:
+                native_fps = float(cap.get(5))  # cv2.CAP_PROP_FPS
+
+                if 1.0 < native_fps < 240.0:
+                    self.native_fps = native_fps
+
+                frame_count = float(cap.get(7))  # cv2.CAP_PROP_FRAME_COUNT
+
+                # A positive frame count identifies a finite video source
+                # for common OpenCV-backed file inputs.
+                self.is_video_file = (
+                    frame_count > 0
+                    and 1.0 < self.native_fps < 240.0
+                )
+            except (TypeError, ValueError, AttributeError):
+                self.is_video_file = False
+            except Exception:
+                self.is_video_file = False
+
+        # Use an epoch-like origin so timestamps remain compatible with
+        # existing event/evidence code that expects Unix timestamps.
+        self.timestamp_origin = time.time()
 
         self.running = True
 
         self.thread = threading.Thread(
             target=self._capture_loop,
             daemon=True,
+            name=f"VideoEngine-{self.source_id}",
         )
-
         self.thread.start()
 
         return True
 
     def _capture_loop(self):
+        """Capture frames, timestamp them, buffer originals, and queue them."""
 
         while self.running:
-
             loop_start = time.perf_counter()
 
             success, image = self.source.read()
@@ -91,15 +118,28 @@ class VideoEngine:
             self.frame_id += 1
 
             current_time = time.perf_counter()
-            # For file sources, use native FPS; for live camera, use measured instant
-            # Instant FPS is 1 / time since last *successful* read
-            instant_fps = self.native_fps
-            # Only override for live camera (if native not set): measure actual decode speed
-            # For file, we throttle to native to avoid 90fps decode burst
-            if instant_fps < 1:
-                instant_fps = 1.0 / max(1e-6, (current_time - self.previous_time))
-            # EMA smoothing
-            self._fps_ema = 0.9 * self._fps_ema + 0.1 * instant_fps
+            elapsed_since_previous = max(
+                1e-6,
+                current_time - self.previous_time,
+            )
+
+            if self.is_video_file:
+                # Use the source video's timeline. Queue blocking must not
+                # artificially increase event durations.
+                frame_timestamp = (
+                    self.timestamp_origin
+                    + (self.frame_id - 1) / self.native_fps
+                )
+                instant_fps = self.native_fps
+            else:
+                # Live camera timestamps represent actual wall-clock time.
+                frame_timestamp = time.time()
+                instant_fps = 1.0 / elapsed_since_previous
+
+            self._fps_ema = (
+                0.9 * self._fps_ema
+                + 0.1 * instant_fps
+            )
             fps = self._fps_ema
 
             self.previous_time = current_time
@@ -107,22 +147,24 @@ class VideoEngine:
             frame = Frame(
                 image=image,
                 frame_id=self.frame_id,
-                timestamp=time.time(),
-                fps=fps,
+                timestamp=frame_timestamp,
+                fps=self.native_fps if self.is_video_file else fps,
                 source_id=self.source_id,
             )
 
-            # Phase 7: store ORIGINAL frame in rolling evidence buffer BEFORE processing queue
-            # This ensures 2-3s pre-event available even if queue drops frames
+            # Store the original frame before the processing queue.
+            # This preserves evidence frames even if the processing queue
+            # drops frames or inference is slower than capture.
             if self.evidence_buffer is not None:
                 try:
                     self.evidence_buffer.add(frame)
                 except Exception:
+                    # Buffer failures must not crash video capture.
                     pass
 
             if self.preserve_all_frames:
-                # File analysis back-pressures decoding instead of dropping frames
-                # when inference is slower than the source video.
+                # Preserve every frame for prerecorded-video analysis.
+                # Stop-aware retries prevent indefinite waiting during stop.
                 while self.running:
                     try:
                         self.frame_queue.put(frame, timeout=0.1)
@@ -130,52 +172,68 @@ class VideoEngine:
                     except queue.Full:
                         continue
             else:
-                # For live sources, prefer the freshest frame over queue latency.
+                # For live streams, prefer recent frames over stale frames.
                 if self.frame_queue.full():
                     try:
                         self.frame_queue.get_nowait()
                     except queue.Empty:
                         pass
+
                 try:
                     self.frame_queue.put(frame, block=False)
                 except queue.Full:
                     pass
 
-            # Throttle file playback to native FPS (~33ms for 30fps) to get correct FPS display and smooth video
-            # Without this, file decodes at 90+ fps burst (your "FPS 90" bug)
-            elapsed = time.perf_counter() - loop_start
-            target_delay = 1.0 / max(1, self.native_fps)
-            sleep_needed = target_delay - elapsed
-            if sleep_needed > 0:
-                time.sleep(sleep_needed)
+            # Pace finite video playback to its native FPS.
+            # Do not sleep an additional time after slow queue processing.
+            if self.is_video_file:
+                elapsed = time.perf_counter() - loop_start
+                target_delay = 1.0 / self.native_fps
+                sleep_needed = target_delay - elapsed
 
-    def read(self) -> Frame | None:
+                if sleep_needed > 0:
+                    time.sleep(sleep_needed)
+
+    def read(self) -> Optional[Frame]:
+        """Return the next queued frame, or None when the queue is empty."""
 
         try:
             return self.frame_queue.get_nowait()
-
         except queue.Empty:
             return None
 
-    def read_latest(self) -> Frame | None:
-        """Drain queue and return latest frame - for smooth display when detector lags."""
+    def read_latest(self) -> Optional[Frame]:
+        """Drain the queue and return its newest available frame."""
+
         latest = None
+
         while True:
             try:
                 latest = self.frame_queue.get_nowait()
             except queue.Empty:
                 break
+
         return latest
 
     @property
     def qsize(self) -> int:
+        """Number of frames currently waiting in the processing queue."""
+
         return self.frame_queue.qsize()
 
     def stop(self):
+        """Stop capture, wait for the thread, and release the source."""
 
         self.running = False
 
         if self.thread is not None:
-            self.thread.join()
+            self.thread.join(timeout=5.0)
+
+            # Do not release the source while its capture thread is still
+            # reading from it.
+            if self.thread.is_alive():
+                return
+
+            self.thread = None
 
         self.source.release()
