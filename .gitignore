@@ -19,7 +19,6 @@ __pycache__/
 *.webp
 
 # Test and evaluation artifacts
-tests/
 evaluation/
 test-results.txt
 
@@ -155,7 +154,6 @@ logs/
 *.db
 
 # Test and evaluation artifacts
-tests/
 evaluation/
 test-results.txt
 coverage.xml
@@ -198,7 +196,6 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 # Test and evaluation artifacts
-tests/
 evaluation/
 test-results.txt
 
