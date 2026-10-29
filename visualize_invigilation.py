@@ -537,7 +537,7 @@ def run_visualization(video_path: str, max_frames: int = 500, headless: bool = F
             total_cnt = len(tracks)
 
             cv2.putText(annotated, "ExamInvigilationAI — LIVE DEMO (unified YOLO-pose + geometry)", (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
-            cv2.putText(annotated, f"Frame {frame_counter}/{max_frames} | {proc_fps:.1f} FPS | det {len(dets)} track {total_cnt} confirmed {confirmed_cnt}", (12, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (210, 210, 210), 1, cv2.LINE_AA)
+            cv2.putText(annotated, f"Frame {frame_counter}/{max_frames} | {proc_fps:.1f} FPS | det {len(dets)} track {total_cnt} confirmed {confirmed_cnt}", (12, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (210, 210, 210), 1, cv2.LINE_AA)
             # Dynamic thresholds line (robust to exam_invigiliator_2 config keys)
             _move_thr = rule_engine.config.get('movement_threshold', rule_engine.config.get('movement_threshold', 50))
             # config may use legacy keys; ensure fallback
