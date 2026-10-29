@@ -272,7 +272,7 @@ class TestHeadTurnTemporalPersistence:
             events = engine.evaluate(state, timestamp=t, frame_id=i)
             events_collected.extend(events)
 
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE)]
+        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
         assert len(confirmed) >= 1, "HEAD_TURN_LEFT should fire after 3.0s of continuous LEFT"
 
     def test_head_turn_right_fires_after_3_seconds(self):
@@ -286,7 +286,7 @@ class TestHeadTurnTemporalPersistence:
             events = engine.evaluate(state, timestamp=t, frame_id=i)
             events_collected.extend(events)
 
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_RIGHT" and e.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE)]
+        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_RIGHT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
         assert len(confirmed) >= 1, "HEAD_TURN_RIGHT should fire after 3.0s"
 
     def test_head_turn_does_not_fire_before_3_seconds(self):
@@ -300,7 +300,7 @@ class TestHeadTurnTemporalPersistence:
             events = engine.evaluate(state, timestamp=t, frame_id=i)
             events_collected.extend(events)
 
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE)]
+        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
         assert len(confirmed) == 0, "HEAD_TURN_LEFT should NOT fire before 3.0s"
 
     def test_head_turn_center_resets_timer(self):
@@ -324,7 +324,7 @@ class TestHeadTurnTemporalPersistence:
             events = engine.evaluate(state, timestamp=t, frame_id=30 + i)
             events_collected.extend(events)
 
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE)]
+        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
         assert len(confirmed) == 0, "Timer should have been reset; 2.5s LEFT after reset should not fire"
 
 
@@ -362,10 +362,10 @@ class TestMultiStudentIsolation:
             s2 = self._make_state(2, "CENTER", frame_id=i, timestamp=t)
             events_all.extend(engine.evaluate(s2, timestamp=t, frame_id=i))
 
-        student1_events = [e for e in events_all if e.student_id == 1 and e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE)]
+        student1_events = [e for e in events_all if e.student_id == 1 and e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
         student2_events = [e for e in events_all if e.student_id == 2]
         assert len(student1_events) >= 1, "Student 1 should have HEAD_TURN_LEFT violation"
-        student2_head = [e for e in student2_events if "HEAD_TURN" in e.event_type and e.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE)]
+        student2_head = [e for e in student2_events if "HEAD_TURN" in e.event_type and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
         assert len(student2_head) == 0, "Student 2 (CENTER) should NOT have head turn violations"
 
 
@@ -459,17 +459,18 @@ class TestViolationActiveFlag:
         active_before = [e for e in engine.get_active_events() if e.student_id == 1]
         assert len(active_before) == 0, "No active events before 3.0s"
 
-        for i in range(20, 40):
+        # YELLOW (3.0s) is only a candidate; ACTIVE starts at RED (2x = 6.0s)
+        for i in range(20, 65):
             t = 100.0 + i * 0.1
             state = self._make_state(1, "LEFT", frame_id=i, timestamp=t)
             engine.evaluate(state, timestamp=t, frame_id=i)
         active_after = [e for e in engine.get_active_events() if e.student_id == 1]
-        assert len(active_after) >= 1, "Should have active events after 3.0s+ of continuous LEFT"
+        assert len(active_after) >= 1, "Should have active events after 6.0s+ (RED) of continuous LEFT"
 
         for i in range(5):
-            t = 104.0 + i * 0.1
-            state = self._make_state(1, "CENTER", frame_id=40 + i, timestamp=t)
-            engine.evaluate(state, timestamp=t, frame_id=40 + i)
+            t = 106.5 + i * 0.1
+            state = self._make_state(1, "CENTER", frame_id=65 + i, timestamp=t)
+            engine.evaluate(state, timestamp=t, frame_id=65 + i)
         active_ended = [e for e in engine.get_active_events() if e.student_id == 1]
         assert len(active_ended) == 0, "Active events should end when student returns to CENTER"
 
@@ -533,9 +534,9 @@ class TestEndToEndPipeline:
 class TestSettingsConfiguration:
 
     def test_head_turn_duration_configurable(self):
-        """HEAD_TURN_DURATION_SECONDS defaults to 3.0."""
+        """HEAD_TURN_DURATION_SECONDS defaults to 2.0."""
         from app.config.settings import settings
-        assert settings.HEAD_TURN_DURATION_SECONDS == 3.0
+        assert settings.HEAD_TURN_DURATION_SECONDS == 2.0
 
     def test_wrist_outside_duration_configurable(self):
         """WRIST_OUTSIDE_DURATION_SECONDS defaults to 2.0."""

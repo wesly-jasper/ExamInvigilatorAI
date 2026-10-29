@@ -63,8 +63,8 @@ def test_wrist_containment_classification():
 
 
 def test_head_turn_temporal_persistence_and_violation():
-    """Verify HEAD_TURN_LEFT triggers after exactly 3.0s continuous duration."""
-    rule_engine = RuleEngine()
+    """Verify HEAD_TURN_LEFT triggers (YELLOW candidate) after exactly 3.0s continuous duration."""
+    rule_engine = RuleEngine({"head_turn_duration_seconds": 3.0})
     student_id = 1
     bbox = [100.0, 100.0, 300.0, 400.0]
     
@@ -93,15 +93,26 @@ def test_head_turn_temporal_persistence_and_violation():
     assert len(events) >= 1, "Violation HEAD_TURN_LEFT should trigger at t=3.0s"
     ev = next(e for e in events if e.rule_id == "HEAD_TURN_LEFT")
     assert ev.student_id == student_id
-    assert ev.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE)
+    # YELLOW is a warning candidate; only RED (2x duration) becomes an ACTIVE violation
+    assert ev.status == EventStatus.CANDIDATE
+    assert ev.severity.value == "medium"
+
+    # Frame 4: t=6.0s - Head still LEFT (duration = 6.0s = 2x threshold -> RED / ACTIVE)
+    state_4 = create_test_state(
+        student_id=student_id, frame_id=150, timestamp=6.0,
+        track_bbox=bbox, head_direction="LEFT", left_wrist_status="INSIDE", right_wrist_status="INSIDE"
+    )
+    events = rule_engine.evaluate(state_4, timestamp=6.0, frame_id=150)
+    ev = next(e for e in events if e.rule_id == "HEAD_TURN_LEFT")
+    assert ev.status == EventStatus.ACTIVE
     assert ev.severity.value == "high"
 
-    # Frame 4: t=4.0s - Head returns to CENTER (Interruption -> ENDED status)
-    state_4 = create_test_state(
-        student_id=student_id, frame_id=100, timestamp=4.0,
+    # Frame 5: t=7.0s - Head returns to CENTER (Interruption -> ENDED status)
+    state_5 = create_test_state(
+        student_id=student_id, frame_id=175, timestamp=7.0,
         track_bbox=bbox, head_direction="CENTER", left_wrist_status="INSIDE", right_wrist_status="INSIDE"
     )
-    events = rule_engine.evaluate(state_4, timestamp=4.0, frame_id=100)
+    events = rule_engine.evaluate(state_5, timestamp=7.0, frame_id=175)
     ended_evs = [e for e in events if e.rule_id == "HEAD_TURN_LEFT" and e.status == EventStatus.ENDED]
     assert len(ended_evs) == 1, "Violation event should transition to ENDED when head returns to CENTER"
 
@@ -128,8 +139,8 @@ def test_head_turn_interruption_resets_timer():
 
 
 def test_wrist_outside_temporal_persistence_and_violation():
-    """Verify WRIST_OUTSIDE_REGION triggers after 2.0s continuous wrist OUTSIDE."""
-    rule_engine = RuleEngine()
+    """Verify WRIST_OUTSIDE_REGION triggers after 2.0s continuous wrist OUTSIDE (bbox fallback, no desk map)."""
+    rule_engine = RuleEngine(desk_map={})
     student_id = 3
     bbox = [100.0, 100.0, 300.0, 400.0]
 
