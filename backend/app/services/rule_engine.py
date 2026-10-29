@@ -54,11 +54,11 @@ class MalpracticeEvent:
 
 # Rule Thresholds (Locked MVP) - from exam_invigiliator_2/ai/rules.py:31
 HANDS_OFF_DESK_YELLOW = 2.0
-HANDS_OFF_DESK_RED = 4.0
+HANDS_OFF_DESK_RED = 3.0
 PEEPING_YELLOW = 2.0
-PEEPING_RED = 4.0
+PEEPING_RED = 3.0
 ITEM_EXCHANGE_YELLOW = 1.5
-ITEM_EXCHANGE_RED = 3.0
+ITEM_EXCHANGE_RED = 2.0
 
 
 class RuleLevel(str, Enum):
