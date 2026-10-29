@@ -43,6 +43,29 @@ export async function fetchPersistedViolations(limit = 100): Promise<Violation[]
   const response = await request<{ violations: RawViolation[] }>(`/api/v1/violations?limit=${limit}&offset=0`);
   return response.violations.map(toViolation);
 }
+export type HistoricalEvidence = {
+  event_id: string;
+  session_id: string;
+  video_exists: boolean;
+  metadata_exists: boolean;
+  video_url: string | null;
+  metadata: Record<string, unknown> | null;
+  created_at: string | null;
+};
+
+export async function fetchHistoricalEvidence(
+  limit = 500,
+  offset = 0,
+): Promise<HistoricalEvidence[]> {
+  const data = await request<{
+    items: HistoricalEvidence[];
+    total: number;
+    limit: number;
+    offset: number;
+  }>(`/api/v1/clips/history?limit=${limit}&offset=${offset}`);
+
+  return Array.isArray(data.items) ? data.items : [];
+}
 
 export interface EvidenceStudentSnapshot {
   student_id?: number | string | null;
@@ -75,7 +98,18 @@ interface BackendLiveEvent {
   event_id: string; student_id: number; rule_id?: string; event_type?: string; severity?: string;
   status?: string; confidence?: number; timestamp?: number; frame_id?: number; reason?: string;
 }
-interface LiveStatus { state: string; frame_id: number; fps?: number; frames_processed?: number; total_frames?: number | null; students: BackendLiveStudent[]; violations?: BackendLiveEvent[] }
+interface LiveStatus {
+  state: string;
+  frame_id: number;
+  timestamp?: number;
+  fps?: number;
+  processing_fps?: number;
+  processing_latency_ms?: number;
+  frames_processed?: number;
+  total_frames?: number | null;
+  students: BackendLiveStudent[];
+  violations?: BackendLiveEvent[];
+}
 interface StartResponse { session_id: string; stream_url: string; video_url: string; processed_video_url: string; total_frames?: number | null }
 
 function toViolation(item: RawViolation): Violation {
@@ -106,8 +140,17 @@ function toViolation(item: RawViolation): Violation {
 export interface LiveCallbacks {
   onUploadProgress: (progress: { percent: number; loaded: number; total: number }) => void;
   onStarted: (session: { sessionId: string; streamUrl: string; videoUrl: string; processedVideoUrl: string; totalFrames?: number }) => void;
-  onProgress: (progress: { percent: number; stage: string; operation: string; frameId: number; videoFps: number; students: LiveStudent[]; events: LiveLogEvent[] }) => void;
-  onComplete: (result: AnalysisResult) => void;
+  onProgress: (progress: {
+    percent: number;
+    stage: string;
+    operation: string;
+    frameId: number;
+    videoFps: number;
+    backendProcessingFps: number;
+    processingLatencyMs: number;
+    students: LiveStudent[];
+    events: LiveLogEvent[];
+  }) => void;
   onError: (message: string) => void;
 }
 
@@ -238,6 +281,8 @@ export function analyzeMediaWithLiveSession(media: UploadedMedia, callbacks: Liv
               : `${framesProcessed.toLocaleString()} frames processed · ${liveStudents.length} students tracked`,
             frameId: framesProcessed,
             videoFps: status.fps ?? 0,
+            backendProcessingFps: status.processing_fps ?? 0,
+            processingLatencyMs: status.processing_latency_ms ?? 0,
             students: liveStudents,
             events: liveEvents,
           });

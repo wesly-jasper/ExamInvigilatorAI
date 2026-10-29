@@ -192,12 +192,16 @@ async def get_evidence_video(event_id: str, request: Request):
     video_path: Path = info["video_path"]  # type: ignore
     # Security: ensure path is within base_dir and is file
     try:
+        
         base_resolved = violation_service.base_dir.resolve()
         target_resolved = Path(video_path).resolve()
-        if not str(target_resolved).startswith(str(base_resolved)):
+
+        if not target_resolved.is_relative_to(base_resolved):
             raise HTTPException(status_code=404, detail="Evidence video not found")
+
         if not target_resolved.is_file():
             raise HTTPException(status_code=404, detail="Evidence video not found")
+
     except HTTPException:
         raise
     except Exception as e:
