@@ -489,6 +489,7 @@ class TrackingManager:
         extractor = self.reid_extractor
         if extractor is None or frame is None or frame.image is None:
             return
+        due = []
         for track in self.tracks:
             # Unmatched tracks only have a predicted box, which may not contain the person.
             if track.state != TrackState.CONFIRMED or track.statistics.misses > 0:
@@ -496,15 +497,18 @@ class TrackingManager:
             prev = prev_states.get(track.track_id)
             is_transition = prev is not None and prev != TrackState.CONFIRMED
             is_periodic = track.statistics.age % self.reid_refresh_interval == 0 and track.statistics.hits > 0
-            if not (is_transition or is_periodic):
-                continue
-            t0 = time.perf_counter()
-            try:
-                emb = extractor.extract_embedding(frame.image, track.motion.bbox)
-            except Exception as e:
-                logger.warning("ReID extraction failed for track %s: %s", track.track_id, e)
-                continue
-            self._reid_latencies_ms.append((time.perf_counter() - t0) * 1000)
+            if is_transition or is_periodic:
+                due.append(track)
+        if not due:
+            return
+        t0 = time.perf_counter()
+        try:
+            embs = extractor.extract_embeddings(frame.image, [t.motion.bbox for t in due])
+        except Exception as e:
+            logger.warning("ReID extraction failed for %d tracks: %s", len(due), e)
+            return
+        self._reid_latencies_ms.append((time.perf_counter() - t0) * 1000 / len(due))
+        for track, emb in zip(due, embs):
             if emb is None or not np.any(emb):
                 continue  # empty/invalid crop: a zero vector would poison appearance matching
             track.feature_history.append(emb)
@@ -680,19 +684,20 @@ class TrackingManager:
             blended = motion_weight * motion + appearance_weight * appearance
         appearance = clip(1 - cosine(det_emb, track.feature_history[-1]), 0, 1), or
         APPEARANCE_NEUTRAL_COST (0.5) for tracks without features, so the whole column
-        stays on one scale. One embedding extraction per ambiguous detection.
+        stays on one scale. All ambiguous detections are embedded in one batch.
         """
         extractor = self.reid_extractor
-        if extractor is None or frame is None or frame.image is None:
+        if extractor is None or frame is None or frame.image is None or not ambiguous:
             return cost_matrix
         has_feat = np.array([bool(t.feature_history) for t in self.tracks])
         track_embs = [t.feature_history[-1] if t.feature_history else None for t in self.tracks]
-        for j in sorted(ambiguous):
-            try:
-                det_emb = extractor.extract_embedding(frame.image, detections[j].bbox)
-            except Exception as e:
-                logger.warning("ReID extraction failed for detection %s: %s", j, e)
-                continue
+        columns = sorted(ambiguous)
+        try:
+            det_embs = extractor.extract_embeddings(frame.image, [detections[j].bbox for j in columns])
+        except Exception as e:
+            logger.warning("ReID extraction failed for %d detections: %s", len(columns), e)
+            return cost_matrix
+        for j, det_emb in zip(columns, det_embs):
             self.total_reid_extractions += 1
             self.window_reid_extractions += 1
 

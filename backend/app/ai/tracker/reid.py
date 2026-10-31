@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 _BACKEND_ROOT = Path(__file__).resolve().parents[3]   # backend/
 _PROJECT_ROOT = _BACKEND_ROOT.parent
 _DEFAULT_OSNET_FILE = "osnet_x0_25_msmt17.pt"
+REID_MAX_BATCH = 64
 
 
 class LightweightReIDExtractor:
@@ -146,41 +147,56 @@ class LightweightReIDExtractor:
         except Exception as e:
             logger.warning("ReID warmup failed: %s", e)
 
-    @torch.no_grad()
     def extract_embedding(self, frame: np.ndarray, bbox: BoundingBox, _measure: bool = True) -> np.ndarray:
+        return self.extract_embeddings(frame, [bbox])[0]
+
+    @torch.no_grad()
+    def extract_embeddings(self, frame: np.ndarray, bboxes: list[BoundingBox]) -> list[np.ndarray]:
+        """
+        One embedding per bbox (a zero vector for an empty crop). OSNet runs all crops
+        in a single forward pass: its cost is mostly per call, not per crop.
+        """
         h, w = frame.shape[:2]
-        x1 = max(0, int(bbox.x1))
-        y1 = max(0, int(bbox.y1))
-        x2 = min(w, int(bbox.x2))
-        y2 = min(h, int(bbox.y2))
-        if x2 <= x1 or y2 <= y1:
-            return np.zeros(self.dim, dtype=np.float32)
-        crop = frame[y1:y2, x1:x2]
-        if crop.size == 0:
-            return np.zeros(self.dim, dtype=np.float32)
+        embs = [np.zeros(self.dim, dtype=np.float32) for _ in bboxes]
+        crops: list[tuple[int, np.ndarray]] = []
+        for idx, bbox in enumerate(bboxes):
+            x1, y1 = max(0, int(bbox.x1)), max(0, int(bbox.y1))
+            x2, y2 = min(w, int(bbox.x2)), min(h, int(bbox.y2))
+            if x2 > x1 and y2 > y1:
+                crops.append((idx, frame[y1:y2, x1:x2]))
+        if not crops:
+            return embs
         if self.model is not None:
-            crop_resized = cv2.resize(crop, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
-            crop_rgb = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2RGB)
-            tensor = self.transform(crop_rgb).unsqueeze(0).to(self.device)
-            feat = self.model(tensor)
-            if isinstance(feat, (tuple, list)):
-                feat = feat[0]
-            feat = torch.nn.functional.normalize(feat, p=2, dim=1)
-            emb = feat.squeeze(0).cpu().numpy().astype(np.float32)
-        else:
+            for start in range(0, len(crops), REID_MAX_BATCH):
+                chunk = crops[start:start + REID_MAX_BATCH]
+                batch = torch.stack([
+                    self.transform(cv2.cvtColor(
+                        cv2.resize(crop, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR),
+                        cv2.COLOR_BGR2RGB,
+                    ))
+                    for _, crop in chunk
+                ]).to(self.device)
+                feat = self.model(batch)
+                if isinstance(feat, (tuple, list)):
+                    feat = feat[0]
+                feat = torch.nn.functional.normalize(feat, p=2, dim=1).cpu().numpy().astype(np.float32)
+                for (idx, _), row in zip(chunk, feat):
+                    embs[idx] = row
+            return embs
+        for idx, crop in crops:
             hist = []
             for c in range(3):
-                h = cv2.calcHist([crop], [c], None, [32], [0, 256])
-                h = cv2.normalize(h, h).flatten()
-                hist.append(h)
+                ch = cv2.calcHist([crop], [c], None, [32], [0, 256])
+                ch = cv2.normalize(ch, ch).flatten()
+                hist.append(ch)
             hist = np.concatenate(hist)
             if len(hist) < self.dim:
                 hist = np.pad(hist, (0, self.dim - len(hist)))
             else:
                 hist = hist[:self.dim]
             norm = np.linalg.norm(hist) + 1e-6
-            emb = (hist / norm).astype(np.float32)
-        return emb
+            embs[idx] = (hist / norm).astype(np.float32)
+        return embs
 
     def latency_ms(self, frame: np.ndarray, bbox: BoundingBox, runs: int = 10) -> float:
         times = []
