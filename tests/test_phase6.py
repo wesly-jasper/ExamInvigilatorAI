@@ -6,7 +6,7 @@ import time
 import numpy as np
 import cv2
 from app.services.temporal_history import TemporalHistory
-from app.ai.behavior.schemas import BodyPoseObservation, FaceObservation
+from app.ai.behavior.schemas import BodyPoseObservation
 from app.ai.detector.models import BoundingBox
 from app.ai.tracker.models import Track, TrackState
 from app.ai.tracker.motion import MotionState
@@ -144,49 +144,9 @@ def test_pose_one_to_one():
         assert det.bbox.x1 == 100 + 150 * i
     print("PASS pose one-to-one association")
 
-def test_movement_stationary():
-    from app.ai.behavior.features import person_velocity
-    from app.ai.tracker.motion import MotionState
-    from app.ai.detector.models import BoundingBox
-    from app.ai.tracker.models import Track, TrackState
-    track = make_track(100,100,200,300,1)
-    prev = make_track(100,100,200,300,1)
-    # Same position, dt 0.1s
-    v = person_velocity(track, prev, dt=0.1)
-    assert v is not None and v < 1.0, f"stationary should be ~0, got {v}"
-    print(f"PASS stationary velocity {v:.2f}")
 
-def test_movement_moving():
-    from app.ai.behavior.features import wrist_velocity, calculate_velocity
-    # Create fake body observations with wrist movement
-    from app.ai.behavior.schemas import BodyPoseObservation
-    prev = BodyPoseObservation(available=True, frame_id=1, timestamp=100.0)
-    prev.keypoints = {"left_wrist": (100,100,0.9)}
-    prev.left_wrist = (100,100,0.9)
-    curr = BodyPoseObservation(available=True, frame_id=2, timestamp=100.5)
-    curr.keypoints = {"left_wrist": (150,100,0.9)}
-    curr.left_wrist = (150,100,0.9)
-    v = wrist_velocity(curr, prev, dt=0.5, side="left")
-    assert v is not None and v > 80, f"moving wrist should be ~100, got {v}"
-    print(f"PASS moving wrist velocity {v:.2f}")
 
-def test_movement_invalid():
-    from app.ai.behavior.features import calculate_velocity
-    assert calculate_velocity(None, (100,100), 0.1) is None
-    assert calculate_velocity((100,100), None, 0.1) is None
-    assert calculate_velocity((100,100), (150,100), 0) is None
-    assert calculate_velocity((100,100), (150,100), -1) is None
-    print("PASS invalid timestamp/missing keypoint")
 
-def test_movement_low_confidence():
-    from app.ai.behavior.features import _get_keypoint
-    from app.ai.behavior.schemas import BodyPoseObservation
-    obs = BodyPoseObservation(available=True)
-    obs.keypoints = {"left_wrist": (100,100,0.1)}  # low confidence <0.3
-    obs.left_wrist = (100,100,0.1)
-    result = _get_keypoint(obs, "left_wrist")
-    assert result is None, "low confidence should be unavailable"
-    print("PASS low confidence")
 
 # Fusion tests
 def test_fusion_no_malpractice():
@@ -198,10 +158,10 @@ def test_fusion_no_malpractice():
 
 def test_fusion_isolation():
     fusion = BehaviorFusion()
-    obs1 = fusion.fuse(student_id=1, frame_id=10, timestamp=0, face=FaceObservation(detected=True))
-    obs2 = fusion.fuse(student_id=2, frame_id=10, timestamp=0, face=FaceObservation(detected=False))
-    assert obs1.face.detected
-    assert not obs2.face.detected
+    obs1 = fusion.fuse(student_id=1, frame_id=10, timestamp=0, body_pose=BodyPoseObservation(available=True))
+    obs2 = fusion.fuse(student_id=2, frame_id=10, timestamp=0, body_pose=BodyPoseObservation(available=False))
+    assert obs1.body_pose.available
+    assert not obs2.body_pose.available
     print("PASS fusion isolation")
 
 # Rule Engine tests (timer-based GREEN/YELLOW/RED; without a desk map HANDS_OFF

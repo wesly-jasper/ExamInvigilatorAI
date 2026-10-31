@@ -141,7 +141,7 @@ class TrackingManager:
         # Cap face-mesh runs per frame (~10 ms each); the most overdue tracks go first.
         self.mediapipe_max_per_frame = max(1, int(getattr(settings, "MEDIAPIPE_MAX_FACES_PER_FRAME", 8)))
         # Body orientation (weighted keypoint fusion)
-        self.orientation_enabled = bool(getattr(settings, "ORIENTATION_ENABLED", True))
+        self.orientation_enabled = bool(getattr(settings, "ORIENTATION_ENABLED", False))
         self.orientation_history_size = int(getattr(settings, "ORIENTATION_HISTORY_SIZE", 7))
         self.orientation_lr_threshold = float(getattr(settings, "ORIENTATION_LEFT_RIGHT_THRESHOLD", 0.28))
         self.orientation_down_threshold = float(getattr(settings, "ORIENTATION_DOWN_THRESHOLD", 0.22))
@@ -624,6 +624,9 @@ class TrackingManager:
                 continue
             self._orientation_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
             if result is None or result.direction == "UNKNOWN":
+                # Do not keep reporting a direction from an older frame.
+                track.metadata.pop("orientation", None)
+                track.metadata.pop("orientation_confidence", None)
                 continue
             track.orientation_history.append({
                 "direction": result.direction,

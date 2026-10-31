@@ -21,7 +21,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-import cv2
 import math
 import numpy as np
 
@@ -109,8 +108,8 @@ class OrientationEstimator:
         self._history_size = history_size
         self._min_confidence = min_confidence
 
-        # Per-track orientation history for temporal smoothing
-        self._history: dict[int, list[str]] = defaultdict(list)
+        # Per-track history of raw results for temporal smoothing
+        self._history: dict[int, list[OrientationResult]] = defaultdict(list)
 
     # ------------------------------------------------------------------
     # Public API
@@ -231,158 +230,29 @@ class OrientationEstimator:
         if raw.direction == "UNKNOWN":
             return raw
 
-        # Append to history
         history = self._history[track_id]
-        history.append(raw.direction)
-
-        # Cap history size
+        history.append(raw)
         if len(history) > self._history_size:
-            self._history[track_id] = history[-self._history_size:]
-            history = self._history[track_id]
+            del history[: len(history) - self._history_size]
 
-        # Majority vote
-        if len(history) >= 3:
-            counter = Counter(history)
-            smoothed_dir, count = counter.most_common(1)[0]
-            raw.direction = smoothed_dir
-            raw.is_smoothed = True
+        if len(history) < 3:
+            return raw
 
-        return raw
-
-    def estimate_for_tracks(
-        self,
-        tracks: list,
-        detections: list,
-        match_result=None,
-    ) -> dict[int, OrientationResult]:
-        """
-        Estimate orientation for all CONFIRMED tracks.
-
-        Parameters
-        ----------
-        tracks
-            List of StudentTrack objects.
-        detections
-            List of Detection objects (with keypoints in metadata).
-        match_result
-            Optional match result (has .matches) to find matched detections.
-            If None, uses track's own keypoint data from metadata.
-
-        Returns
-        -------
-        Dict mapping track_id -> OrientationResult.
-        """
-        from app.ai.tracker.models import TrackState
-
-        results: dict[int, OrientationResult] = {}
-
-        # Build track_idx -> det_idx mapping
-        match_map: dict[int, int] = {}
-        if match_result is not None:
-            try:
-                for t_idx, d_idx in match_result.matches:
-                    match_map[int(t_idx)] = int(d_idx)
-            except Exception:
-                pass
-
-        for t_idx, track in enumerate(tracks):
-            if track.state != TrackState.CONFIRMED:
-                continue
-
-            keypoints = None
-
-            # Try to get keypoints from matched detection
-            d_idx = match_map.get(t_idx)
-            if d_idx is not None and 0 <= d_idx < len(detections):
-                det = detections[d_idx]
-                kp = det.metadata.get("keypoints")
-                if kp is not None:
-                    keypoints = np.array(kp)
-
-            # Fallback: check track metadata
-            if keypoints is None:
-                kp = track.metadata.get("last_keypoints")
-                if kp is not None:
-                    keypoints = np.array(kp)
-
-            if keypoints is None:
-                continue
-
-            result = self.estimate_with_smoothing(track.track_id, keypoints)
-            if result.direction != "UNKNOWN":
-                results[track.track_id] = result
-
-        return results
-
-    def visualize(
-        self,
-        frame: np.ndarray,
-        track_orientations: dict[int, OrientationResult],
-        tracks: list,
-    ) -> np.ndarray:
-        """
-        Draw orientation labels and debug scores on the frame.
-
-        Parameters
-        ----------
-        frame
-            Frame to annotate.
-        track_orientations
-            Dict mapping track_id -> OrientationResult.
-        tracks
-            List of StudentTrack objects (for bbox positions).
-
-        Returns
-        -------
-        Annotated frame.
-        """
-        from app.ai.tracker.models import TrackState
-
-        # Color mapping for orientation
-        colors = {
-            "FORWARD": (0, 255, 0),    # Green
-            "LEFT": (0, 165, 255),      # Orange
-            "RIGHT": (255, 165, 0),     # Blue-ish
-            "DOWN": (0, 0, 255),        # Red
-            "UNKNOWN": (128, 128, 128),  # Gray
-        }
-
-        for track in tracks:
-            if track.state != TrackState.CONFIRMED:
-                continue
-
-            orient = track_orientations.get(track.track_id)
-            if orient is None:
-                continue
-
-            bbox = track.motion.bbox
-            color = colors.get(orient.direction, (255, 255, 255))
-
-            # Direction label below the bbox
-            label = f"Orient: {orient.direction}"
-            cv2.putText(
-                frame,
-                label,
-                (bbox.x1, bbox.y2 + 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                color,
-                2,
-            )
-
-            # Debug scores
-            debug = f"B:{orient.body_score:.2f} E:{orient.eye_score:.2f} A:{orient.ear_score:.2f}"
-            cv2.putText(
-                frame,
-                debug,
-                (bbox.x1, bbox.y2 + 40),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.4,
-                (200, 200, 200),
-                1,
-            )
-
-        return frame
+        # Majority vote on direction; scores are averaged over the frames that voted
+        # for it, so score/confidence always describe the returned direction.
+        smoothed_dir, _ = Counter(r.direction for r in history).most_common(1)[0]
+        votes = [r for r in history if r.direction == smoothed_dir]
+        n = float(len(votes))
+        return OrientationResult(
+            direction=smoothed_dir,
+            confidence=sum(r.confidence for r in votes) / n,
+            score=sum(r.score for r in votes) / n,
+            body_score=sum(r.body_score for r in votes) / n,
+            eye_score=sum(r.eye_score for r in votes) / n,
+            ear_score=sum(r.ear_score for r in votes) / n,
+            is_down=smoothed_dir == "DOWN",
+            is_smoothed=True,
+        )
 
     def clear_track(self, track_id: int) -> None:
         """Remove history for a track (e.g., on REMOVED state)."""
@@ -522,18 +392,25 @@ class OrientationEstimator:
         """
         Detect if the person is looking down.
 
-        Checks if the nose is significantly below the eye center,
-        normalized by shoulder width.
+        Checks if the nose is significantly below the eye center, normalised by
+        body scale. Shoulder width alone collapses when the student turns sideways
+        (which made every profile view look "down"), so the scale is the larger of
+        the shoulder width and the eye-to-shoulder distance; for a frontal student
+        that is the shoulder width, as before.
         """
         if left_eye is None or right_eye is None:
             return False
 
+        eye_center_x = (left_eye[0] + right_eye[0]) / 2.0
         eye_center_y = (left_eye[1] + right_eye[1]) / 2.0
         nose_below = nose[1] - eye_center_y  # positive = below
 
         shoulder_width = abs(right_shoulder[0] - left_shoulder[0])
-        if shoulder_width < 5.0:
+        shoulder_mid_x = (left_shoulder[0] + right_shoulder[0]) / 2.0
+        shoulder_mid_y = (left_shoulder[1] + right_shoulder[1]) / 2.0
+        eye_to_shoulders = float(np.hypot(shoulder_mid_x - eye_center_x, shoulder_mid_y - eye_center_y))
+        scale = max(shoulder_width, eye_to_shoulders)
+        if scale < 5.0:
             return False
 
-        ratio = nose_below / shoulder_width
-        return ratio > self._down_threshold
+        return nose_below / scale > self._down_threshold

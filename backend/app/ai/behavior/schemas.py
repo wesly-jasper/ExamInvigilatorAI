@@ -5,59 +5,9 @@ Each sub-observation explicitly represents availability; unknown/unavailable is 
 Distinguishes model confidence vs geometric/quality score.
 """
 from dataclasses import dataclass, field
-from typing import Optional, List, Any
+from typing import Optional
 
 from app.ai.detector.models import BoundingBox
-
-
-@dataclass(slots=True)
-class FaceObservation:
-    """Face detection/landmark observation per student."""
-
-    detected: bool = False
-    bbox: Optional[BoundingBox] = None  # face bbox if available (upper 40% of person)
-    landmarks_available: bool = False
-    landmarks: Optional[List[tuple[float, float]]] = None  # normalized x,y
-    landmark_count: int = 0
-    # Distinguish model confidence vs heuristic quality
-    confidence: Optional[float] = None  # actual MediaPipe/model confidence if exposed, else None
-    quality: Optional[float] = None  # geometric quality (e.g., face size, sharpness) 0-1
-    frame_id: int = 0
-    timestamp: float = 0.0
-
-
-@dataclass(slots=True)
-class EyesObservation:
-    """Eye/iris observation per student."""
-
-    available: bool = False
-    left_eye_landmarks: Optional[List[tuple[float, float]]] = None
-    right_eye_landmarks: Optional[List[tuple[float, float]]] = None
-    iris_landmarks: Optional[List[tuple[float, float]]] = None
-    left_eye_openness: Optional[float] = None  # EAR 0-1 if reliable
-    right_eye_openness: Optional[float] = None
-    eye_openness_available: bool = False
-    blink_detected: Optional[bool] = None  # only if temporal history available
-    frame_id: int = 0
-    timestamp: float = 0.0
-    # Quality vs confidence
-    confidence: Optional[float] = None
-    quality: Optional[float] = None
-
-
-@dataclass(slots=True)
-class GazeObservation:
-    """Eye gaze estimation per student - HEAD POSE IS NOT EYE GAZE."""
-
-    available: bool = False  # False until real gaze estimator validated
-    horizontal_gaze: Optional[float] = None  # -1 left, 0 center, 1 right
-    vertical_gaze: Optional[float] = None  # -1 up, 1 down
-    gaze_direction: Optional[str] = None  # e.g., "left", "center", "right"
-    gaze_target: Optional[str] = None  # e.g., "screen", "desk", "neighbor"
-    confidence: Optional[float] = None
-    frame_id: int = 0
-    timestamp: float = 0.0
-    reason: Optional[str] = None  # why unavailable, e.g., "iris landmarks not available"
 
 
 @dataclass(slots=True)
@@ -102,7 +52,6 @@ def check_wrist_containment(
     return "OUTSIDE"
 
 
-
 @dataclass(slots=True)
 class BodyPoseObservation:
     """Body pose per student - 17 COCO or 33 BlazePose keypoints."""
@@ -135,42 +84,6 @@ class BodyPoseObservation:
 
 
 @dataclass(slots=True)
-class HandsObservation:
-    """Hand/wrist per student."""
-
-    available: bool = False
-    left_wrist: Optional[tuple[float, float, float]] = None  # from body pose if available
-    right_wrist: Optional[tuple[float, float, float]] = None
-    left_hand_landmarks: Optional[List[tuple[float, float]]] = None  # 21 MediaPipe Hands
-    right_hand_landmarks: Optional[List[tuple[float, float]]] = None
-    left_hand_bbox: Optional[BoundingBox] = None
-    right_hand_bbox: Optional[BoundingBox] = None
-    left_hand_movement: Optional[float] = None
-    right_hand_movement: Optional[float] = None
-    frame_id: int = 0
-    timestamp: float = 0.0
-    confidence: Optional[float] = None
-
-
-@dataclass(slots=True)
-class ObjectsObservation:
-    """Prohibited objects per student ROI. Object detection is removed; always available=False."""
-
-    available: bool = False
-    # List of detected objects near this student
-    objects: List[dict[str, Any]] = field(default_factory=list)  # each {type, bbox, confidence}
-    phone_detected: bool = False
-    laptop_detected: bool = False
-    tablet_detected: bool = False
-    book_detected: bool = False
-    paper_detected: bool = False
-    calculator_detected: bool = False
-    earphones_detected: bool = False
-    frame_id: int = 0
-    timestamp: float = 0.0
-
-
-@dataclass(slots=True)
 class MovementObservation:
     """Movement per student - derived from tracker, not new model."""
 
@@ -196,13 +109,8 @@ class BehaviorObservation:
     frame_id: int
     timestamp: float
 
-    face: FaceObservation = field(default_factory=FaceObservation)
-    eyes: EyesObservation = field(default_factory=EyesObservation)
-    gaze: GazeObservation = field(default_factory=GazeObservation)
     head_pose: HeadPoseObservation = field(default_factory=HeadPoseObservation)
     body_pose: BodyPoseObservation = field(default_factory=BodyPoseObservation)
-    hands: HandsObservation = field(default_factory=HandsObservation)
-    objects: ObjectsObservation = field(default_factory=ObjectsObservation)
     movement: MovementObservation = field(default_factory=MovementObservation)
 
     # Overall
