@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.config.settings import settings
 from app.schemas.response import APIResponse
 
 router = APIRouter(tags=["Health"])
@@ -17,6 +18,6 @@ async def health():
         data={
             "status": "healthy",
             "service": "ExamInvigilatorAI Backend",
-            "version": "1.0.0",
+            "version": settings.APP_VERSION,
         },
     )

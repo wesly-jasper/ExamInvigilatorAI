@@ -565,7 +565,7 @@ def run_visualization(video_path: str, max_frames: int = 500, headless: bool = F
             writer.write(annotated)
 
             if not sample_frame_saved and frame_counter >= 30:
-                sample_img_path = pathlib.Path("clips/visual_invigilation_sample.jpg")
+                sample_img_path = _proj_root / "clips" / "visual_invigilation_sample.jpg"
                 cv2.imwrite(str(sample_img_path), annotated)
                 print(f"Sample screenshot saved to {sample_img_path}")
                 sample_frame_saved = True
@@ -580,7 +580,7 @@ def run_visualization(video_path: str, max_frames: int = 500, headless: bool = F
                     paused = True
                     print("Paused. Press 'P' to resume.")
                 elif key == ord('s') or key == ord('S'):
-                    snap_path = f"clips/snapshot_frame_{frame_counter}.jpg"
+                    snap_path = str(_proj_root / "clips" / f"snapshot_frame_{frame_counter}.jpg")
                     cv2.imwrite(snap_path, annotated)
                     print(f"Saved snapshot to {snap_path}")
 
@@ -616,10 +616,10 @@ def run_visualization(video_path: str, max_frames: int = 500, headless: bool = F
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Real-Time Exam Invigilation AI Visualizer (unified YOLO-pose + geometry)")
-    parser.add_argument("--video", type=str, default="sample_clips/clip5.mp4", help="Path to input exam video clip")
+    parser.add_argument("--video", type=str, default=str(_proj_root / "sample_clips" / "clip5.mp4"), help="Path to input exam video clip")
     parser.add_argument("--max-frames", type=int, default=300, help="Maximum frames to process (default: 300)")
     parser.add_argument("--headless", action="store_true", help="Run without opening GUI window (save video only)")
-    parser.add_argument("--output", type=str, default="clips/visual_invigilation_demo.mp4", help="Output MP4 file path")
+    parser.add_argument("--output", type=str, default=str(_proj_root / "clips" / "visual_invigilation_demo.mp4"), help="Output MP4 file path")
     args = parser.parse_args()
 
     run_visualization(video_path=args.video, max_frames=args.max_frames, headless=args.headless, output_path=args.output)

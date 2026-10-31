@@ -86,13 +86,15 @@ class TestKeypointGeometryClassification:
         ear_mid = eye_mid
         lear_x = ear_mid - ear_dist / 2
         rear_x = ear_mid + ear_dist / 2
-        # For left turn, left ear occluded -> lower conf
+        # Image-space LEFT turn (nose towards image-left) = student turned to their
+        # right: their right ear (COCO 4) is hidden, their left ear (COCO 3) visible.
+        # See the sign convention in app/ai/tracker/head_pose.py.
         if left_turn:
-            lear = (lear_x, 100.0, ear_conf_low)
-            rear = (rear_x, 100.0, ear_conf_high)
-        elif right_turn:
             lear = (lear_x, 100.0, ear_conf_high)
             rear = (rear_x, 100.0, ear_conf_low)
+        elif right_turn:
+            lear = (lear_x, 100.0, ear_conf_low)
+            rear = (rear_x, 100.0, ear_conf_high)
         else:
             lear = (lear_x, 100.0, ear_conf_high)
             rear = (rear_x, 100.0, ear_conf_high)
@@ -191,20 +193,31 @@ class TestKeypointGeometryClassification:
         assert c2 > 0.3
 
     def test_ear_confidence_asymmetry_reinforces(self):
-        """Large ear gap + matching offset increases confidence vs gap opposite."""
-        base = self._make_kpts_dict(nose_x=None, left_turn=True)  # left ear low, right high, offset LEFT
-        d1, c1 = classify_head_direction(base)
-        # Now opposite gap (left high, right low) but still LEFT offset -> should be lower confidence
-        kpts_opposite = self._make_kpts_dict(nose_x=None, left_turn=False)
-        # Force LEFT offset but swapped ear conf
-        kpts_opposite["nose"] = (200 - 0.35 * 40, 100, 0.90)
-        kpts_opposite["left_eye"] = (180, 100, 0.90)
-        kpts_opposite["right_eye"] = (220, 100, 0.90)
-        kpts_opposite["left_ear"] = (170, 100, 0.90)  # high left (opposite)
-        kpts_opposite["right_ear"] = (230, 100, 0.35)  # low right
-        d2, c2 = classify_head_direction(kpts_opposite)
-        assert d1 == "LEFT" and d2 == "LEFT"
-        assert c1 > c2, f"Matching ear gap should give higher confidence {c1} > {c2}"
+        """Ear asymmetry consistent with the nose offset raises confidence; contradicting lowers it.
+
+        Convention (head_pose.py): image-LEFT turn -> left ear (COCO 3) visible,
+        right ear (COCO 4) hidden; image-RIGHT is the mirror case.
+        """
+        def kpts(nose_x, left_ear_c, right_ear_c):
+            return {"nose": (nose_x, 100, 0.90), "left_eye": (180, 100, 0.90), "right_eye": (220, 100, 0.90),
+                    "left_ear": (170, 100, left_ear_c), "right_ear": (230, 100, right_ear_c)}
+
+        left_x = 200 - 0.35 * 40
+        d_sym, c_sym = classify_head_direction(kpts(left_x, 0.90, 0.90))
+        d_match, c_match = classify_head_direction(kpts(left_x, 0.90, 0.35))
+        d_contra, c_contra = classify_head_direction(kpts(left_x, 0.35, 0.90))
+        assert d_sym == d_match == d_contra == "LEFT"
+        assert c_match > c_sym > c_contra, (c_match, c_sym, c_contra)
+
+        right_x = 200 + 0.35 * 40
+        d_r_match, c_r_match = classify_head_direction(kpts(right_x, 0.35, 0.90))
+        d_r_contra, c_r_contra = classify_head_direction(kpts(right_x, 0.90, 0.35))
+        assert d_r_match == d_r_contra == "RIGHT"
+        assert c_r_match > c_r_contra
+
+        # The helper's left_turn case uses the matching asymmetry
+        d1, c1 = classify_head_direction(self._make_kpts_dict(nose_x=None, left_turn=True))
+        assert d1 == "LEFT" and abs(c1 - c_match) < 1e-9
 
     def test_array_input_17x3(self):
         """Support np array (17,3) input."""
@@ -218,9 +231,9 @@ class TestKeypointGeometryClassification:
         d, c = classify_head_direction(arr)
         assert d == "CENTER"
         # Left turn array
-        arr[0] = [180, 100, 0.90]  # nose left
-        arr[3] = [170, 100, 0.35]  # left ear occluded
-        arr[4] = [230, 100, 0.85]
+        arr[0] = [180, 100, 0.90]  # nose towards image-left
+        arr[3] = [170, 100, 0.85]  # left ear visible
+        arr[4] = [230, 100, 0.35]  # right ear hidden (turned to the student's right)
         d2, _ = classify_head_direction(arr)
         assert d2 == "LEFT"
 
@@ -236,96 +249,160 @@ class TestKeypointGeometryClassification:
         assert d2 == "RIGHT"
 
 
-# ─── 2. RuleEngine HEAD_TURN temporal persistence ───
+# ─── 2. RuleEngine PEEPING temporal persistence (relative yaw baseline) ───
+#
+# Peeping is judged relative to each student's own baseline yaw
+# (settings.PEEPING_RELATIVE_YAW): the first PEEPING_BASELINE_WARMUP_SECONDS of
+# yaw samples set the baseline (median) and count as CENTER; afterwards LEFT /
+# RIGHT only when |yaw - baseline| > PEEPING_YAW_DEVIATION. Thresholds:
+# PEEPING_YELLOW (candidate) / PEEPING_RED (active).
+
+from app.config.settings import settings as _settings
+
+TURN_YAW = _settings.PEEPING_YAW_DEVIATION + 15.0  # 45 deg: clearly beyond the deviation
+YELLOW = _settings.PEEPING_YELLOW
+RED = _settings.PEEPING_RED
+STEP = 0.1
+
+
+def _head_state(student_id, direction, frame_id, timestamp, yaw=None, head_conf=0.85):
+    if yaw is None:
+        yaw = -TURN_YAW if direction == "LEFT" else (TURN_YAW if direction == "RIGHT" else 0.0)
+    head_obs = HeadPoseObservation(
+        available=True, yaw=yaw, pitch=0.0, roll=0.0, direction=direction,
+        confidence=head_conf, frame_id=frame_id, timestamp=timestamp,
+    )
+    return StudentBehaviorState(
+        student_id=student_id, timestamp=timestamp, frame_id=frame_id,
+        head_direction=direction, head_pose=head_obs,
+    )
+
+
+class _Feeder:
+    """Feeds per-student head states on a shared 10 Hz media clock."""
+
+    def __init__(self, engine, t0=100.0):
+        self.engine = engine
+        self.t = t0
+        self.fid = 0
+        self.events = []
+
+    def run(self, seconds, per_student):
+        """per_student: {student_id: direction}. Advances `seconds` (exclusive end)."""
+        n = int(round(seconds / STEP))
+        out = []
+        for _ in range(n):
+            t = round(self.t, 6)
+            for sid, direction in per_student.items():
+                out.extend(self.engine.evaluate(_head_state(sid, direction, self.fid, t), timestamp=t, frame_id=self.fid))
+            self.t += STEP
+            self.fid += 1
+        self.events.extend(out)
+        return out
+
+    def baseline(self, *student_ids, seconds=2.0):
+        return self.run(seconds, {sid: "CENTER" for sid in student_ids})
+
+
+def _peeping(events, statuses=(EventStatus.CANDIDATE, EventStatus.ACTIVE)):
+    return [e for e in events if e.rule_id == "PEEPING" and e.status in statuses]
 
 
 class TestHeadTurnTemporalPersistence:
 
-    def _make_state(self, student_id, direction, frame_id, timestamp, head_conf=0.85):
-        """Helper: create StudentBehaviorState with given head direction."""
-        head_obs = HeadPoseObservation(
-            available=True,
-            yaw=-30.0 if direction == "LEFT" else (30.0 if direction == "RIGHT" else 0.0),
-            pitch=0.0,
-            roll=0.0,
-            direction=direction,
-            confidence=head_conf,
-            frame_id=frame_id,
-            timestamp=timestamp,
-        )
-        return StudentBehaviorState(
-            student_id=student_id,
-            timestamp=timestamp,
-            frame_id=frame_id,
-            head_direction=direction,
-            head_pose=head_obs,
-        )
+    def test_settings_relative_yaw_defaults(self):
+        assert _settings.PEEPING_RELATIVE_YAW is True
+        assert _settings.PEEPING_YAW_DEVIATION == 30.0
+        assert _settings.PEEPING_BASELINE_WARMUP_SECONDS == 1.5
+        assert (YELLOW, RED) == (2.0, 3.0)
+
+    def _assert_lifecycle(self, direction):
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        assert feed.baseline(1) == []
+        turn_start = round(feed.t, 6)
+        events = feed.run(RED + 0.5, {1: direction})
+        assert len(events) == 2, [(e.status, e.timestamp) for e in events]
+        cand, act = events
+        assert cand is act, "candidate is upgraded in place (same event object/event_id)"
+        ev = act
+        assert ev.rule_id == ev.event_type == "PEEPING"
+        assert ev.status == EventStatus.ACTIVE
+        assert ev.severity == Severity.HIGH
+        assert ev.evidence["direction"] == direction
+        assert ev.event_start == turn_start
+        assert engine.get_active_events() == [ev]
+        # No alias events
+        assert not any(e.event_type.startswith("HEAD_TURN") for e in feed.events)
+        # Back to centre ends it
+        ended = feed.run(STEP, {1: "CENTER"})
+        assert ended == [ev] and ev.status == EventStatus.ENDED
+        assert engine.get_active_events() == []
 
     def test_head_turn_left_fires_after_3_seconds(self):
-        """HEAD_TURN_LEFT fires ONLY after 3.0s continuous persistence."""
-        engine = RuleEngine({"head_turn_duration_seconds": 3.0})
-        events_collected = []
-
-        for i in range(35):
-            t = 100.0 + i * 0.1
-            state = self._make_state(1, "LEFT", frame_id=i, timestamp=t)
-            events = engine.evaluate(state, timestamp=t, frame_id=i)
-            events_collected.extend(events)
-
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
-        assert len(confirmed) >= 1, "HEAD_TURN_LEFT should fire after 3.0s of continuous LEFT"
+        """PEEPING LEFT: candidate at YELLOW (2 s), active at RED (3 s), after a baseline."""
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        feed.baseline(1)
+        turn_start = round(feed.t, 6)
+        events = feed.run(YELLOW + STEP, {1: "LEFT"})
+        assert len(events) == 1
+        assert events[0].status == EventStatus.CANDIDATE
+        assert events[0].severity == Severity.MEDIUM
+        assert abs(events[0].timestamp - (turn_start + YELLOW)) < 1e-6
+        self._assert_lifecycle("LEFT")
 
     def test_head_turn_right_fires_after_3_seconds(self):
-        """HEAD_TURN_RIGHT fires ONLY after 3.0s continuous persistence."""
-        engine = RuleEngine({"head_turn_duration_seconds": 3.0})
-        events_collected = []
-
-        for i in range(35):
-            t = 100.0 + i * 0.1
-            state = self._make_state(1, "RIGHT", frame_id=i, timestamp=t)
-            events = engine.evaluate(state, timestamp=t, frame_id=i)
-            events_collected.extend(events)
-
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_RIGHT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
-        assert len(confirmed) >= 1, "HEAD_TURN_RIGHT should fire after 3.0s"
+        self._assert_lifecycle("RIGHT")
 
     def test_head_turn_does_not_fire_before_3_seconds(self):
-        """No violation fires in first 2.9 seconds."""
-        engine = RuleEngine({"head_turn_duration_seconds": 3.0})
-        events_collected = []
-
-        for i in range(25):
-            t = 100.0 + i * 0.1
-            state = self._make_state(1, "LEFT", frame_id=i, timestamp=t)
-            events = engine.evaluate(state, timestamp=t, frame_id=i)
-            events_collected.extend(events)
-
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
-        assert len(confirmed) == 0, "HEAD_TURN_LEFT should NOT fire before 3.0s"
+        """No event below the YELLOW threshold."""
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        feed.baseline(1)
+        feed.run(YELLOW - STEP, {1: "LEFT"})
+        assert _peeping(feed.events) == []
+        assert engine.rule_states[1]["PEEPING"].state == "CANDIDATE"  # timer is running
 
     def test_head_turn_center_resets_timer(self):
         """Returning to CENTER resets the timer."""
-        engine = RuleEngine({"head_turn_duration_seconds": 3.0})
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        feed.baseline(1)
+        feed.run(1.5, {1: "LEFT"})
+        feed.run(0.5, {1: "CENTER"})
+        feed.run(YELLOW - STEP, {1: "LEFT"})
+        assert _peeping(feed.events) == [], "1.8 s LEFT after reset must not fire"
+        feed.run(2 * STEP, {1: "LEFT"})  # reaches exactly YELLOW since the reset
+        assert len(_peeping(feed.events)) == 1
 
-        for i in range(20):
-            t = 100.0 + i * 0.1
-            state = self._make_state(1, "LEFT", frame_id=i, timestamp=t)
-            engine.evaluate(state, timestamp=t, frame_id=i)
+    def test_constant_turn_from_start_becomes_baseline(self):
+        """A student who sits turned from the very start is NOT peeping (relative yaw)."""
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        feed.run(6.0, {1: "LEFT"})
+        assert feed.events == []
+        assert engine._timers[1].yaw_baseline == -TURN_YAW
 
-        for i in range(10):
-            t = 102.0 + i * 0.1
-            state = self._make_state(1, "CENTER", frame_id=20 + i, timestamp=t)
-            engine.evaluate(state, timestamp=t, frame_id=20 + i)
+    def test_small_deviation_from_baseline_is_center(self):
+        engine = RuleEngine(desk_map={})
+        t = 100.0
+        events = []
+        for i in range(60):
+            yaw = 0.0 if i < 20 else -(_settings.PEEPING_YAW_DEVIATION - 5.0)
+            ts = round(t + i * STEP, 6)
+            events += engine.evaluate(_head_state(1, "LEFT", i, ts, yaw=yaw), timestamp=ts, frame_id=i)
+        assert events == []
 
-        events_collected = []
-        for i in range(25):
-            t = 103.0 + i * 0.1
-            state = self._make_state(1, "LEFT", frame_id=30 + i, timestamp=t)
-            events = engine.evaluate(state, timestamp=t, frame_id=30 + i)
-            events_collected.extend(events)
-
-        confirmed = [e for e in events_collected if e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
-        assert len(confirmed) == 0, "Timer should have been reset; 2.5s LEFT after reset should not fire"
+    def test_absolute_mode_when_relative_disabled(self, monkeypatch):
+        """With PEEPING_RELATIVE_YAW=False the engine classifies absolute direction."""
+        monkeypatch.setattr(_settings, "PEEPING_RELATIVE_YAW", False)
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        events = feed.run(YELLOW + STEP, {1: "LEFT"})
+        assert len(events) == 1 and events[0].status == EventStatus.CANDIDATE
+        assert events[0].evidence["direction"] == "LEFT"
+        assert events[0].event_start == 100.0
 
 
 # ─── 3. Multi-student isolation ───
@@ -333,40 +410,28 @@ class TestHeadTurnTemporalPersistence:
 
 class TestMultiStudentIsolation:
 
-    def _make_state(self, student_id, direction, frame_id, timestamp):
-        head_obs = HeadPoseObservation(
-            available=True,
-            yaw=-30.0 if direction == "LEFT" else (30.0 if direction == "RIGHT" else 0.0),
-            direction=direction,
-            confidence=0.85,
-            frame_id=frame_id,
-            timestamp=timestamp,
-        )
-        return StudentBehaviorState(
-            student_id=student_id,
-            timestamp=timestamp,
-            frame_id=frame_id,
-            head_direction=direction,
-            head_pose=head_obs,
-        )
-
     def test_independent_student_timers(self):
-        """Two students: student 1 turns LEFT, student 2 stays CENTER. Only student 1 should trigger."""
-        engine = RuleEngine({"head_turn_duration_seconds": 3.0})
-        events_all = []
+        """Student 1 turns LEFT, student 2 stays CENTER. Only student 1 triggers."""
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        feed.baseline(1, 2)
+        feed.run(RED + 0.5, {1: "LEFT", 2: "CENTER"})
+        s1 = _peeping([e for e in feed.events if e.student_id == 1])
+        assert len(s1) == 2 and s1[0] is s1[1] and s1[1].status == EventStatus.ACTIVE
+        assert [e for e in feed.events if e.student_id == 2] == []
 
-        for i in range(35):
-            t = 100.0 + i * 0.1
-            s1 = self._make_state(1, "LEFT", frame_id=i, timestamp=t)
-            events_all.extend(engine.evaluate(s1, timestamp=t, frame_id=i))
-            s2 = self._make_state(2, "CENTER", frame_id=i, timestamp=t)
-            events_all.extend(engine.evaluate(s2, timestamp=t, frame_id=i))
-
-        student1_events = [e for e in events_all if e.student_id == 1 and e.event_type == "HEAD_TURN_LEFT" and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
-        student2_events = [e for e in events_all if e.student_id == 2]
-        assert len(student1_events) >= 1, "Student 1 should have HEAD_TURN_LEFT violation"
-        student2_head = [e for e in student2_events if "HEAD_TURN" in e.event_type and e.status in (EventStatus.CANDIDATE, EventStatus.CONFIRMED, EventStatus.ACTIVE)]
-        assert len(student2_head) == 0, "Student 2 (CENTER) should NOT have head turn violations"
+    def test_independent_baselines(self):
+        """Each student has their own baseline: same absolute yaw, different verdicts."""
+        engine = RuleEngine(desk_map={})
+        events = []
+        for i in range(60):
+            ts = round(100.0 + i * STEP, 6)
+            # Student 1 normally sits at -40 deg (angled camera), student 2 at 0 deg.
+            y1, y2 = -40.0, (0.0 if i < 20 else -40.0)
+            events += engine.evaluate(_head_state(1, "LEFT", i, ts, yaw=y1), timestamp=ts, frame_id=i)
+            events += engine.evaluate(_head_state(2, "LEFT", i, ts, yaw=y2), timestamp=ts, frame_id=i)
+        assert {e.student_id for e in events} == {2}
+        assert all(e.rule_id == "PEEPING" for e in events)
 
 
 # ─── 4. No fabricated data validation ───
@@ -398,12 +463,12 @@ class TestNoFabricatedData:
         assert conf == 0.0
 
     def test_manager_uses_keypoint_geometry(self):
-        """Verify TrackingManager now uses YOLO-keypoint geometry, not MediaPipe."""
+        """TrackingManager's per-frame head direction comes from YOLO-keypoint geometry."""
         import inspect
         from app.ai.tracker.manager import TrackingManager
         source = inspect.getsource(TrackingManager._update_head_pose_from_keypoints)
-        assert "classify_head_direction" in source, "_update_head_pose_from_keypoints MUST use classify_head_direction"
-        # Check that no CODE line has hardcoded 0.85 MediaPipe confidence
+        assert "estimate_from_keypoints" in source, "_update_head_pose_from_keypoints MUST use the keypoint estimator"
+        assert "mediapipe" not in source.lower() and "solvepnp" not in source.lower()
         code_lines = [line.strip() for line in source.split('\n')
                       if line.strip() and not line.strip().startswith('#')
                       and not line.strip().startswith('"""')
@@ -411,10 +476,18 @@ class TestNoFabricatedData:
         for line in code_lines:
             if '0.85' in line and 'confidence' in line.lower():
                 assert False, f"Hardcoded 0.85 confidence found: {line}"
-        # Also verify _update_pose_features shim does not contain MediaPipe
-        src_old = inspect.getsource(TrackingManager._update_pose_features)
-        assert "mediapipe" not in src_old.lower()
-        assert "solvepnp" not in src_old.lower()
+        # The estimator itself is the geometry classifier: same verdict as classify_head_direction
+        est = HeadPoseEstimator()
+        kpts = {"nose": (186, 100, 0.9), "left_eye": (180, 100, 0.9), "right_eye": (220, 100, 0.9),
+                "left_ear": (170, 100, 0.85), "right_ear": (230, 100, 0.85)}
+        yaw, pitch, roll, direction, conf, detected = est.estimate_from_keypoints(kpts)
+        exp_dir, exp_conf = classify_head_direction(kpts)
+        assert detected and direction == exp_dir == "LEFT"
+        assert abs(conf - exp_conf) < 1e-9
+        assert yaw < 0 and pitch == 0.0 and roll == 0.0
+        # Missing nose -> undetected, never fabricated
+        kpts["nose"] = (186, 100, 0.1)
+        assert est.estimate_from_keypoints(kpts)[3:] == ("UNKNOWN", 0.0, False)
 
     def test_head_pose_no_mediapipe_import(self):
         """head_pose.py should not import mediapipe."""
@@ -431,60 +504,82 @@ class TestNoFabricatedData:
 
 class TestViolationActiveFlag:
 
-    def _make_state(self, student_id, direction, frame_id, timestamp):
-        head_obs = HeadPoseObservation(
-            available=True,
-            yaw=-30.0 if direction == "LEFT" else (30.0 if direction == "RIGHT" else 0.0),
-            direction=direction,
-            confidence=0.85,
-            frame_id=frame_id,
-            timestamp=timestamp,
-        )
-        return StudentBehaviorState(
-            student_id=student_id,
-            timestamp=timestamp,
-            frame_id=frame_id,
-            head_direction=direction,
-            head_pose=head_obs,
-        )
-
     def test_get_active_events_matches_violation_active(self):
-        """get_active_events() returns events matching violation_active=True logic."""
-        engine = RuleEngine({"head_turn_duration_seconds": 3.0})
+        """get_active_events() holds only RED (status active) incidents; candidates are open but not active."""
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        feed.baseline(1)
+        feed.run(YELLOW + 0.5, {1: "LEFT"})
+        assert [e for e in engine.get_active_events() if e.student_id == 1] == [], "YELLOW is only a candidate"
+        open_events = engine.get_open_events()
+        assert len(open_events) == 1 and open_events[0].status == EventStatus.CANDIDATE
 
-        for i in range(20):
-            t = 100.0 + i * 0.1
-            state = self._make_state(1, "LEFT", frame_id=i, timestamp=t)
-            engine.evaluate(state, timestamp=t, frame_id=i)
-        active_before = [e for e in engine.get_active_events() if e.student_id == 1]
-        assert len(active_before) == 0, "No active events before 3.0s"
+        feed.run(RED - YELLOW, {1: "LEFT"})
+        active = [e for e in engine.get_active_events() if e.student_id == 1]
+        assert len(active) == 1 and active[0] is open_events[0]
+        assert active[0].status == EventStatus.ACTIVE
 
-        # YELLOW (3.0s) is only a candidate; ACTIVE starts at RED (2x = 6.0s)
-        for i in range(20, 65):
-            t = 100.0 + i * 0.1
-            state = self._make_state(1, "LEFT", frame_id=i, timestamp=t)
-            engine.evaluate(state, timestamp=t, frame_id=i)
-        active_after = [e for e in engine.get_active_events() if e.student_id == 1]
-        assert len(active_after) >= 1, "Should have active events after 6.0s+ (RED) of continuous LEFT"
+        ended = feed.run(0.5, {1: "CENTER"})
+        assert ended == active and active[0].status == EventStatus.ENDED
+        assert engine.get_active_events() == [] and engine.get_open_events() == []
+        assert engine.get_completed_events()[-1] is active[0]
 
-        for i in range(5):
-            t = 106.5 + i * 0.1
-            state = self._make_state(1, "CENTER", frame_id=65 + i, timestamp=t)
-            engine.evaluate(state, timestamp=t, frame_id=65 + i)
-        active_ended = [e for e in engine.get_active_events() if e.student_id == 1]
-        assert len(active_ended) == 0, "Active events should end when student returns to CENTER"
+    def test_warning_only_incident_goes_candidate_to_ended(self):
+        engine = RuleEngine(desk_map={})
+        feed = _Feeder(engine)
+        feed.baseline(1)
+        cand = feed.run(YELLOW + 0.5, {1: "LEFT"})
+        ended = feed.run(STEP, {1: "CENTER"})
+        assert len(cand) == 1 and ended == cand
+        assert cand[0].status == EventStatus.ENDED
+        assert cand[0].severity == Severity.MEDIUM
+        assert cand[0].evidence["level"] == "YELLOW"
+        assert engine.get_active_events() == []
 
 
-# ─── 6. Pose refresh interval validation ───
+# ─── 6. Pose refresh: keypoint head direction every frame ───
 
 
 class TestPoseRefreshInterval:
 
     def test_pose_refresh_interval_is_1(self):
-        """pose_refresh_interval must be 1 (per-frame cheap math) after MediaPipe removal."""
+        """Keypoint head direction is refreshed on EVERY frame for confirmed tracks
+        (MediaPipe 3D runs separately every MEDIAPIPE_HEAD_POSE_INTERVAL frames)."""
         from app.ai.tracker.manager import TrackingManager
-        tm = TrackingManager()
-        assert tm.pose_refresh_interval == 1, "pose_refresh_interval must be 1 for per-frame YOLO-keypoint geometry (was 5 for MediaPipe)"
+        from app.ai.detector.models import Detection
+        from app.ai.video.frame import Frame
+        from app.ai.tracker.models import TrackState
+
+        tm = TrackingManager(reid_enabled=False)
+        tm.mediapipe_enabled = False
+        tm.orientation_enabled = False
+        assert tm.pose_enabled is True
+
+        kpts = np.zeros((17, 3), dtype=np.float32)
+        kpts[0] = [186, 100, 0.9]   # nose shifted to image-left -> LEFT
+        kpts[1] = [180, 100, 0.9]
+        kpts[2] = [220, 100, 0.9]
+        kpts[3] = [170, 100, 0.85]
+        kpts[4] = [230, 100, 0.85]
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        confirmed_frames = []
+        track = None
+        for fid in range(1, 13):
+            det = Detection(bbox=BoundingBox(x1=150, y1=80, x2=250, y2=300), confidence=0.9,
+                            class_id=0, class_name="person", frame_id=fid, metadata={"keypoints": kpts})
+            tracks = tm.update([det], Frame(image=image, frame_id=fid, timestamp=fid / 10.0, fps=10.0, source_id="t"))
+            assert len(tracks) == 1
+            track = tracks[0]
+            if track.state == TrackState.CONFIRMED:
+                confirmed_frames.append(fid)
+                last = track.pose_history[-1]
+                assert last["frame_id"] == fid, "pose must be refreshed on this very frame"
+                assert last["source"] == "keypoints"
+                assert last["direction"] == "LEFT"
+        assert len(confirmed_frames) >= 5
+        # One keypoint pose entry per confirmed frame (refresh interval 1)
+        keypoint_frames = [p["frame_id"] for p in track.pose_history if p["source"] == "keypoints"]
+        assert keypoint_frames[-len(confirmed_frames):] == confirmed_frames
 
 
 # ─── 7. End-to-end BehaviorFusion → RuleEngine pipeline ───
@@ -493,39 +588,36 @@ class TestPoseRefreshInterval:
 class TestEndToEndPipeline:
 
     def test_fusion_to_rule_engine_head_direction_propagation(self):
-        """Head direction flows: HeadPoseObservation → BehaviorFusion → StudentBehaviorState → RuleEngine."""
+        """Head yaw flows: HeadPoseObservation → BehaviorFusion → StudentBehaviorState → RuleEngine PEEPING."""
         fusion = BehaviorFusion()
-        engine = RuleEngine({"head_turn_duration_seconds": 3.0})
+        engine = RuleEngine(desk_map={})
+        bbox = BoundingBox(x1=100, y1=100, x2=300, y2=500)
 
-        head_obs = HeadPoseObservation(
-            available=True,
-            yaw=-35.0,
-            pitch=0.0,
-            roll=0.0,
-            direction="LEFT",
-            confidence=0.80,
-            frame_id=1,
-            timestamp=100.0,
-        )
+        def frame_state(i, t, yaw, direction):
+            head_obs = HeadPoseObservation(
+                available=True, yaw=yaw, pitch=0.0, roll=0.0, direction=direction,
+                confidence=0.80, frame_id=i, timestamp=t,
+            )
+            beh_obs = fusion.fuse(student_id=1, frame_id=i, timestamp=t, head_pose=head_obs, track_bbox=bbox)
+            return fusion.create_behavior_state(student_id=1, frame_id=i, timestamp=t, behavior_obs=beh_obs, track_bbox=bbox)
 
-        beh_obs = fusion.fuse(
-            student_id=1, frame_id=1, timestamp=100.0,
-            head_pose=head_obs,
-            track_bbox=BoundingBox(x1=100, y1=100, x2=300, y2=500),
-        )
+        first = frame_state(0, 100.0, -35.0, "LEFT")
+        assert first.head_direction == "LEFT", "head_direction must propagate from HeadPoseObservation through fusion"
+        assert first.head_pose.confidence == 0.80, "Real confidence must propagate"
+        assert first.head_pose.yaw == -35.0
 
-        beh_state = fusion.create_behavior_state(
-            student_id=1, frame_id=1, timestamp=100.0,
-            behavior_obs=beh_obs,
-            track_bbox=BoundingBox(x1=100, y1=100, x2=300, y2=500),
-        )
-
-        assert beh_state.head_direction == "LEFT", "head_direction must propagate from HeadPoseObservation through fusion"
-        assert beh_state.head_pose.confidence == 0.80, "Real confidence must propagate"
-
-        events = engine.evaluate(beh_state, timestamp=100.0, frame_id=1)
-        rule_state = engine._get_rule_state(1, "HEAD_TURN_LEFT")
-        assert rule_state.state == "CANDIDATE", "First evaluation should create CANDIDATE state"
+        events = []
+        # 2 s baseline looking at the paper (yaw 0), then 3.5 s turned LEFT (yaw -45)
+        for i in range(55):
+            t = round(100.0 + i * STEP, 6)
+            yaw, d = (0.0, "CENTER") if i < 20 else (-45.0, "LEFT")
+            events += engine.evaluate(frame_state(i, t, yaw, d), timestamp=t, frame_id=i)
+            if i == 20:
+                assert engine._get_rule_state(1, "PEEPING").state == "CANDIDATE", "turn starts the PEEPING timer"
+        assert len(events) == 2 and events[0] is events[1]
+        assert events[1].status == EventStatus.ACTIVE
+        assert events[1].evidence["direction"] == "LEFT"
+        assert events[1].event_start == 102.0
 
 
 # ─── 8. Settings configuration validation ───

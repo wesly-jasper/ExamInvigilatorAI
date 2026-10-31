@@ -1,0 +1,29 @@
+# Backend runtime dependencies (single source of truth).
+# Install from the repository root:  pip install -r backend/requirements-dev.txt
+#
+# PyTorch is pulled in by ultralytics. On CPU-only machines / CI install the
+# CPU wheel first to avoid the multi-GB CUDA build:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# For an NVIDIA GPU use the matching CUDA index instead (e.g. .../whl/cu121).
+
+# Web API
+fastapi>=0.110
+python-multipart>=0.0.9
+uvicorn[standard]>=0.29
+python-dotenv>=1.0
+pydantic>=2.6,<3
+pydantic-settings>=2.2,<3
+loguru>=0.7
+
+# Vision / ML
+# List only the contrib build here (mediapipe needs it). ultralytics still pulls
+# opencv-python transitively; the numpy<2 pin keeps it on a compatible 4.x wheel.
+opencv-contrib-python>=4.9,<5
+# mediapipe 0.10.21 and the OpenCV 4.x wheels are built against NumPy 1.x.
+numpy>=1.26,<2
+ultralytics>=8.4,<9
+filterpy==1.4.5
+scipy>=1.11
+mediapipe==0.10.21
+# Bundled ffmpeg binary so evidence clips are browser-playable H.264 without a system install
+imageio-ffmpeg>=0.5

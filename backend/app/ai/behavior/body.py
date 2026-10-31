@@ -4,12 +4,14 @@ Expected landmarks: nose, shoulders, elbows, wrists, hips, knees, ankles
 No verified model currently available - returns unavailable.
 Do NOT fabricate landmarks.
 """
-from typing import Optional
+import logging
 
 import numpy as np
 
 from app.ai.behavior.schemas import BodyPoseObservation
 from app.ai.tracker.roi import ROI
+
+logger = logging.getLogger(__name__)
 
 
 class BodyPoseAnalyzer:
@@ -23,6 +25,13 @@ class BodyPoseAnalyzer:
 
     def __init__(self, model_name: str = "yolo26n-pose", device: str = "cuda", conf: float = 0.3, iou: float = 0.65, imgsz: int = 1280):
         self.model_name = model_name
+        try:
+            import torch
+            if str(device).startswith("cuda") and not torch.cuda.is_available():
+                logger.warning("BodyPoseAnalyzer: CUDA unavailable, using CPU")
+                device = "cpu"
+        except ImportError:
+            device = "cpu"
         self.device = device
         self.conf = conf
         self.iou = iou
@@ -42,12 +51,13 @@ class BodyPoseAnalyzer:
             ver = "unknown"
 
         # Check for yolo26n-pose.pt locally
+        backend_dir = pathlib.Path(__file__).resolve().parents[3]  # backend/
+        project_root = backend_dir.parent
         local_paths = [
-            pathlib.Path(__file__).resolve().parents[2] / "models" / "yolo26n-pose.pt",
-            pathlib.Path("yolo26n-pose.pt"),
-            pathlib.Path(r"D:\clg project\ExamInvigilationAI\yolo26n-pose.pt"),
-            pathlib.Path(r"D:\clg project\ExamInvigilationAI\backend\yolo26n-pose.pt"),
-            pathlib.Path(r"D:\clg project\ExamInvigilationAI\backend\models\yolo26n-pose.pt"),
+            project_root / "models" / "yolo26n-pose.pt",
+            backend_dir / "models" / "yolo26n-pose.pt",
+            backend_dir / "app" / "models" / "yolo26n-pose.pt",
+            project_root / "yolo26n-pose.pt",
         ]
         found = None
         for p in local_paths:
@@ -56,7 +66,11 @@ class BodyPoseAnalyzer:
                 break
 
         if found is None:
-            # Try to load via YOLO('yolo26n-pose.pt') which will auto-download if not found
+            # Not found locally: ultralytics auto-downloads 'yolo26n-pose.pt' into the CWD.
+            logger.warning(
+                "BodyPoseAnalyzer: yolo26n-pose.pt not found in %s; ultralytics will download it at runtime",
+                [str(p.parent) for p in local_paths],
+            )
             try:
                 from ultralytics import YOLO
 
@@ -64,6 +78,7 @@ class BodyPoseAnalyzer:
                 self.model_name = f"yolo26n-pose (auto-download, ultralytics {ver})"
                 return
             except Exception as e:
+                logger.error("BodyPoseAnalyzer: yolo26n-pose download/load failed: %s", e)
                 self.model = None
                 self.model_name = f"yolo26n-pose not found: {e}"
                 return
@@ -75,6 +90,7 @@ class BodyPoseAnalyzer:
                 self.model_name = f"yolo26n-pose ({found.name}, ultralytics {ver})"
                 return
             except Exception as e:
+                logger.error("BodyPoseAnalyzer: failed to load %s: %s", found, e)
                 self.model = None
                 self.model_name = f"yolo26n-pose load failed: {e}"
                 return
@@ -137,7 +153,8 @@ class BodyPoseAnalyzer:
                 obs.confidence = None
                 obs.quality = None
             return obs
-        except Exception:
+        except Exception as e:
+            logger.warning("BodyPoseAnalyzer.from_detection failed for frame %s: %s", frame_id, e)
             obs.available = False
             return obs
 
@@ -219,7 +236,8 @@ class BodyPoseAnalyzer:
                         obs.quality = 0.0
                     observations.append(obs)
             return observations
-        except Exception:
+        except Exception as e:
+            logger.warning("BodyPoseAnalyzer.analyze_frame failed for frame %s: %s", frame_id, e)
             return []
 
     def get_info(self) -> dict:

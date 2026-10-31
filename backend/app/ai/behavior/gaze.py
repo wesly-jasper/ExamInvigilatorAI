@@ -1,5 +1,5 @@
 """
-Gaze estimation - Phase 5 Foundation
+Gaze estimation - NOT IMPLEMENTED (stub; always available=False).
 IMPORTANT: HEAD POSE IS NOT EYE GAZE. Do NOT convert yaw/pitch into gaze.
 
 This module is the interface for future gaze estimation.

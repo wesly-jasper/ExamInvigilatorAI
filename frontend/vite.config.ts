@@ -1,30 +1,48 @@
-// @lovable.dev/vite-tanstack-config already includes the following — do NOT add them manually
-// or the app will break with duplicate plugins:
-//   - TanStack devtools (dev-only, first), tanstackStart, viteReact, tailwindcss, tsConfigPaths,
-//     nitro (build-only using cloudflare as a default target), VITE_* env injection, @ path alias,
-//     React/TanStack dedupe, error logger plugins, and sandbox detection (port/host/strictPort).
-// You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
-import { defineConfig } from "@lovable.dev/vite-tanstack-config";
+import { defineConfig, type ProxyOptions } from "vite";
+import tailwindcss from "@tailwindcss/vite";
+import tsConfigPaths from "vite-tsconfig-paths";
+import { tanstackStart } from "@tanstack/react-start/plugin/vite";
+import viteReact from "@vitejs/plugin-react";
+import { nitro } from "nitro/vite";
 
-const backendProxy = {
+// The FastAPI backend is proxied under /api for `vite dev` and `vite preview` only.
+// Deployed builds must set VITE_API_URL (see .env.example) so the browser can reach
+// the backend directly.
+const backendProxy: Record<string, ProxyOptions> = {
   "/api": {
     target: "http://127.0.0.1:8000",
     changeOrigin: true,
   },
 };
 
-export default defineConfig({
-  vite: {
-    server: {
-      proxy: backendProxy,
-    },
-    preview: {
-      proxy: backendProxy,
-    },
+export default defineConfig(({ command }) => ({
+  server: {
+    host: "::",
+    port: 8080,
+    proxy: backendProxy,
   },
-  tanstackStart: {
-    // Redirect TanStack Start's bundled server entry to src/server.ts (our SSR error wrapper).
-    // nitro/vite builds from this
-    server: { entry: "server" },
+  preview: {
+    proxy: backendProxy,
   },
-});
+  resolve: {
+    dedupe: ["react", "react-dom", "react/jsx-runtime", "react/jsx-dev-runtime"],
+  },
+  plugins: [
+    tailwindcss(),
+    tsConfigPaths({ projects: ["./tsconfig.json"] }),
+    tanstackStart({
+      importProtection: {
+        behavior: "error",
+        client: {
+          files: ["**/server/**"],
+          specifiers: ["server-only"],
+        },
+      },
+      // Use src/server.ts (our SSR error wrapper) as the server entry.
+      server: { entry: "server" },
+    }),
+    // Nitro produces the deployable server bundle; only needed for production builds.
+    ...(command === "build" ? [nitro({ defaultPreset: "cloudflare-module" })] : []),
+    viteReact(),
+  ],
+}));

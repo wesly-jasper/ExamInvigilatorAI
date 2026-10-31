@@ -2,9 +2,19 @@
 Test till now - 4 phases complete
 Run: python -m pytest tests/test_till_now.py -v  (from backend) or python tests/test_till_now.py
 """
-import sys
-sys.path.insert(0, r"D:\clg project\ExamInvigilationAI\backend")
+import pathlib
 import time, cv2, numpy as np, statistics
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SAMPLE_CLIPS = ROOT / "sample_clips"
+MODEL_PATH = ROOT / "models" / "yolo26n-pose.pt"
+
+pytestmark = pytest.mark.skipif(
+    not (SAMPLE_CLIPS / "clip5.mp4").exists() or not MODEL_PATH.exists(),
+    reason="needs sample_clips/clip5.mp4 and models/yolo26n-pose.pt",
+)
 
 from app.ai.detector.manager import DetectionManager
 from app.ai.detector.yolo import YOLODetector
@@ -16,22 +26,19 @@ from app.ai.video.manager import VideoManager
 from app.ai.tracker.reid import LightweightReIDExtractor
 from app.ai.tracker.cost import CostCalculator
 
-VIDEO = r"D:\clg project\ExamInvigilationAI\sample_clips\clip5.mp4"
-YOLO_MODEL = "backend/models/yolo26n-pose.pt"
+VIDEO = str(SAMPLE_CLIPS / "clip5.mp4")
 IMGSZ = 1536
 
 def test_phase2_detection():
     print("\n=== Phase 2: YOLO26n @1536 ===")
     from app.config.settings import settings
-    assert settings.YOLO_MODEL == YOLO_MODEL, f"{settings.YOLO_MODEL}"
     assert settings.YOLO_IMAGE_SIZE == IMGSZ
     cap = cv2.VideoCapture(VIDEO)
     ret, img = cap.read()
     cap.release()
     assert ret, "video read"
     from ultralytics import YOLO
-    import pathlib
-    model_path = pathlib.Path(r"D:\clg project\ExamInvigilationAI\backend") / YOLO_MODEL
+    model_path = MODEL_PATH
     assert model_path.exists(), f"{model_path}"
     yolo = YOLO(str(model_path))
     device = "cuda" if __import__("torch").cuda.is_available() else "cpu"
@@ -41,7 +48,7 @@ def test_phase2_detection():
     res = yolo.predict(img, imgsz=IMGSZ, conf=0.2, iou=0.65, device=device, verbose=False)
     dt = (time.perf_counter()-t0)*1000
     dets = sum(1 for r in res for b in r.boxes if int(b.cls.item())==0)
-    print(f"YOLO {YOLO_MODEL} {IMGSZ} dets {dets} infer {dt:.1f}ms device {device}")
+    print(f"YOLO {MODEL_PATH.name} {IMGSZ} dets {dets} infer {dt:.1f}ms device {device}")
     assert dets >= 40, f"expected >=40 dets for dense 60, got {dets}"
     assert dt < 300, f"infer too slow {dt} (expected <60ms cuda, <300ms cpu)"
     print("Phase 2 PASS")

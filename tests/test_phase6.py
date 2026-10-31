@@ -2,7 +2,6 @@
 Tests for Phase 6 - Temporal History, Pose Association, Movement, Fusion, Rule Engine
 """
 import sys
-sys.path.insert(0, r"D:\clg project\ExamInvigilationAI\backend")
 import time
 import numpy as np
 import cv2
@@ -70,12 +69,80 @@ def test_temporal_latest_clear():
     print("PASS latest/clear")
 
 # Pose association tests
+# The standalone YoloPoseAdapter was removed: pose keypoints now come from the
+# YOLO pose detector itself (one forward pass gives bbox + 17 keypoints, kept in
+# Detection.metadata["keypoints"]) and BodyPoseAnalyzer.from_detection() turns
+# them into a BodyPoseObservation.
+
+class _Arr:
+    """Minimal tensor stand-in exposing .cpu().numpy()."""
+    def __init__(self, a):
+        self._a = np.asarray(a)
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self._a
+
+    def __len__(self):
+        return len(self._a)
+
+
+def _mock_pose_result(n=2, kpt_conf=0.8, with_non_person=True):
+    rng = np.random.default_rng(0)
+    xyxy = [[100 + 150 * i, 100, 200 + 150 * i, 300] for i in range(n)]
+    conf = [0.9] * n
+    cls = [0] * n
+    kpts = rng.random((n, 17, 3)).astype(np.float32) * 100
+    kpts[:, :, 2] = kpt_conf
+    if with_non_person:
+        xyxy.append([0, 0, 10, 10])
+        conf.append(0.5)
+        cls.append(1)
+        kpts = np.concatenate([kpts, np.zeros((1, 17, 3), np.float32)])
+
+    class _Boxes:
+        def __init__(self):
+            self.xyxy = _Arr(np.array(xyxy, np.float32))
+            self.conf = _Arr(np.array(conf, np.float32))
+            self.cls = _Arr(np.array(cls, np.float32))
+
+        def __len__(self):
+            return len(xyxy)
+
+    class _Kpts:
+        data = _Arr(kpts)
+
+    class _Result:
+        boxes = _Boxes()
+        keypoints = _Kpts()
+        names = {0: "person", 1: "bicycle"}
+
+    return _Result(), kpts
+
+
+def _frame(fid=10):
+    from app.ai.video.frame import Frame
+    return Frame(image=np.zeros((480, 640, 3), np.uint8), frame_id=fid, timestamp=0.0, fps=25.0, source_id="test")
+
+
+def _body_analyzer():
+    # Bypass __init__ (which loads model weights); from_detection needs no model.
+    return object.__new__(BodyPoseAnalyzer)
+
+
 def test_pose_one_to_one():
-    from app.ai.behavior.yolo_pose import YoloPoseAdapter
-    adapter = YoloPoseAdapter()
-    # Mock test: we can't easily create YOLO result without model, but we can test the adapter exists
-    assert adapter is not None
-    print("PASS pose adapter exists")
+    from app.ai.detector.yolo import YOLODetector
+    result, kpts = _mock_pose_result(n=2)
+    detections, raw = YOLODetector()._parse_result(result, _frame())
+    assert raw == 3
+    assert len(detections) == 2, "only person boxes become detections"
+    for i, det in enumerate(detections):
+        # keypoints stay aligned with their own box (one-to-one, by index)
+        np.testing.assert_allclose(det.metadata["keypoints"], kpts[i])
+        assert det.bbox.x1 == 100 + 150 * i
+    print("PASS pose one-to-one association")
 
 def test_movement_stationary():
     from app.ai.behavior.features import person_velocity
@@ -137,107 +204,126 @@ def test_fusion_isolation():
     assert not obs2.face.detected
     print("PASS fusion isolation")
 
-# Rule Engine tests
+# Rule Engine tests (timer-based GREEN/YELLOW/RED; without a desk map HANDS_OFF
+# uses the bbox wrist status from fusion; thresholds 2.0 s YELLOW / 3.0 s RED).
+def _hands(sid, ts, fid, outside=True):
+    return StudentBehaviorState(
+        student_id=sid, timestamp=ts, frame_id=fid,
+        left_wrist_status="OUTSIDE" if outside else "INSIDE",
+        right_wrist_status="INSIDE",
+    )
+
+
+def _run(engine, sid, t0, t1, fid0=0, outside=True, step=0.1):
+    out = []
+    n = int(round((t1 - t0) / step))
+    for i in range(n + 1):
+        ts = round(t0 + i * step, 6)
+        out.extend(engine.evaluate(_hands(sid, ts, fid0 + i, outside), timestamp=ts, frame_id=fid0 + i))
+    return out
+
+
 def test_rule_normal_to_candidate():
-    engine = RuleEngine(config={"candidate_duration": 0.1, "confirmation_duration": 0.1, "event_end_duration": 0.5, "rule_cooldown": 1.0})
-    from app.ai.behavior.fusion import StudentBehaviorState
-    state = StudentBehaviorState(student_id=1, timestamp=100.0, frame_id=10, body_movement=60, movement_state="moving")
-    # First call should go to CANDIDATE
-    events = engine.evaluate(state, timestamp=100.0, frame_id=10)
-    assert len(events)==0
-    assert engine._get_rule_state(1, "SUSPICIOUS_MOVEMENT").state == "CANDIDATE"
+    engine = RuleEngine(desk_map={})
+    assert engine._get_rule_state(1, "HANDS_OFF_DESK").state == "NORMAL"
+    events = engine.evaluate(_hands(1, 100.0, 10), timestamp=100.0, frame_id=10)
+    assert events == []
+    assert engine._get_rule_state(1, "HANDS_OFF_DESK").state == "CANDIDATE"
+    events = _run(engine, 1, 100.1, 101.9, fid0=11)
+    assert events == [], "no event before the YELLOW threshold (2.0 s)"
+    events = engine.evaluate(_hands(1, 102.0, 40), timestamp=102.0, frame_id=40)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.rule_id == ev.event_type == "HANDS_OFF_DESK"
+    assert ev.status == EventStatus.CANDIDATE
+    assert ev.severity == Severity.MEDIUM
+    assert ev.event_start == 100.0 and ev.start_frame == 10
+    assert engine.get_active_events() == []
     print("PASS NORMAL->CANDIDATE")
 
+
 def test_rule_candidate_to_confirmed():
-    engine = RuleEngine(config={"candidate_duration": 0.1, "confirmation_duration": 0.1})
-    from app.ai.behavior.fusion import StudentBehaviorState
-    state = StudentBehaviorState(student_id=1, timestamp=100.0, frame_id=10, body_movement=60)
-    engine.evaluate(state, timestamp=100.0, frame_id=10)  # CANDIDATE
-    time.sleep(0.15)
-    events = engine.evaluate(state, timestamp=100.2, frame_id=11)  # Should be CONFIRMED
-    # Check state is CONFIRMED or ACTIVE
-    s = engine._get_rule_state(1, "SUSPICIOUS_MOVEMENT").state
-    assert s in ["CONFIRMED", "ACTIVE"], f"expected CONFIRMED/ACTIVE got {s}"
-    print(f"PASS CANDIDATE->CONFIRMED ({s})")
+    engine = RuleEngine(desk_map={})
+    events = _run(engine, 1, 100.0, 103.0)
+    assert len(events) == 2, f"expected candidate + upgrade, got {[(e.status, e.timestamp) for e in events]}"
+    # Same incident object upgraded in place: candidate -> active at RED (3.0 s)
+    assert events[0] is events[1]
+    ev = events[1]
+    assert ev.status == EventStatus.ACTIVE
+    assert ev.severity == Severity.MEDIUM  # HANDS_OFF_DESK RED severity is medium
+    assert ev.timestamp == 103.0
+    assert engine._get_rule_state(1, "HANDS_OFF_DESK").state == "ACTIVE"
+    assert engine.get_active_events() == [ev]
+    print("PASS CANDIDATE->ACTIVE")
+
 
 def test_rule_one_frame_spike_ignored():
-    engine = RuleEngine(config={"candidate_duration": 0.5, "movement_threshold": 50})
-    from app.ai.behavior.fusion import StudentBehaviorState
-    # One spike
-    state = StudentBehaviorState(student_id=1, timestamp=100.0, frame_id=10, body_movement=60)
-    engine.evaluate(state, timestamp=100.0, frame_id=10)
-    # Next frame normal
-    state2 = StudentBehaviorState(student_id=1, timestamp=100.1, frame_id=11, body_movement=10)
-    events = engine.evaluate(state2, timestamp=100.1, frame_id=11)
-    # Should not be confirmed, should still be CANDIDATE or back to NORMAL
-    s = engine._get_rule_state(1, "SUSPICIOUS_MOVEMENT").state
-    assert s in ["CANDIDATE", "NORMAL"], f"one spike should not confirm, got {s}"
-    print(f"PASS one-frame spike ignored ({s})")
+    engine = RuleEngine(desk_map={})
+    events = engine.evaluate(_hands(1, 100.0, 10), timestamp=100.0, frame_id=10)
+    events += engine.evaluate(_hands(1, 100.1, 11, outside=False), timestamp=100.1, frame_id=11)
+    assert events == []
+    assert engine._get_rule_state(1, "HANDS_OFF_DESK").state == "NORMAL"
+    # A later run restarts the timer from scratch (1.9 s < YELLOW).
+    events = _run(engine, 1, 101.0, 102.9, fid0=20)
+    assert events == [], "timer must restart after the spike"
+    print("PASS one-frame spike ignored")
+
 
 def test_rule_cooldown():
-    engine = RuleEngine(config={"candidate_duration": 0.01, "confirmation_duration": 0.01, "event_end_duration": 0.01, "rule_cooldown": 1.0})
-    from app.ai.behavior.fusion import StudentBehaviorState
-    state = StudentBehaviorState(student_id=1, timestamp=100.0, frame_id=10, body_movement=60)
-    # Trigger to ACTIVE
-    engine.evaluate(state, timestamp=100.0, frame_id=10)
-    engine.evaluate(state, timestamp=100.02, frame_id=11)
-    engine.evaluate(state, timestamp=100.04, frame_id=12)
-    # End event
-    state2 = StudentBehaviorState(student_id=1, timestamp=101.0, frame_id=20, body_movement=10)
-    engine.evaluate(state2, timestamp=101.0, frame_id=20)
-    # Try to trigger again immediately (within cooldown)
-    events = engine.evaluate(state, timestamp=101.1, frame_id=21)
-    # Should be suppressed by cooldown
-    s = engine._get_rule_state(1, "SUSPICIOUS_MOVEMENT").state
-    # Cooldown check is in _should_trigger, so it should not go to CANDIDATE
-    print(f"Cooldown state {s} (should be NORMAL with cooldown)")
-    print("PASS cooldown")
+    # No cooldown in the timer engine: the condition stopping ends the incident,
+    # and a new run of the condition is a brand-new incident.
+    engine = RuleEngine(desk_map={})
+    first = _run(engine, 1, 100.0, 103.0)
+    ended = engine.evaluate(_hands(1, 103.1, 99, outside=False), timestamp=103.1, frame_id=99)
+    assert len(ended) == 1 and ended[0] is first[0]
+    assert ended[0].status == EventStatus.ENDED
+    assert abs(ended[0].duration - 3.1) < 1e-6
+    assert engine.get_active_events() == []
+    second = _run(engine, 1, 104.0, 106.0, fid0=100)
+    assert len(second) == 1 and second[0].status == EventStatus.CANDIDATE
+    assert second[0].event_id != first[0].event_id
+    print("PASS end + new incident")
+
 
 def test_rule_per_student_isolation():
-    engine = RuleEngine()
-    from app.ai.behavior.fusion import StudentBehaviorState
-    s1 = StudentBehaviorState(student_id=1, timestamp=100.0, frame_id=10, body_movement=60)
-    s2 = StudentBehaviorState(student_id=2, timestamp=100.0, frame_id=10, body_movement=10)
-    engine.evaluate(s1, timestamp=100.0, frame_id=10)
-    engine.evaluate(s2, timestamp=100.0, frame_id=10)
-    assert engine._get_rule_state(1, "SUSPICIOUS_MOVEMENT").state == "CANDIDATE"
-    assert engine._get_rule_state(2, "SUSPICIOUS_MOVEMENT").state == "NORMAL"
+    engine = RuleEngine(desk_map={})
+    events = []
+    for i in range(31):
+        ts = round(100.0 + i * 0.1, 6)
+        events += engine.evaluate(_hands(1, ts, i, True), timestamp=ts, frame_id=i)
+        events += engine.evaluate(_hands(2, ts, i, False), timestamp=ts, frame_id=i)
+    assert engine._get_rule_state(1, "HANDS_OFF_DESK").state == "ACTIVE"
+    assert engine._get_rule_state(2, "HANDS_OFF_DESK").state == "NORMAL"
+    assert {e.student_id for e in events} == {1}
     print("PASS per-student isolation")
 
+
 def test_disabled_rules():
-    engine = RuleEngine()
-    assert not engine.is_rule_enabled("LOOKING_AWAY")
-    assert not engine.is_rule_enabled("PHONE_USAGE")
-    assert engine.is_rule_enabled("SUSPICIOUS_MOVEMENT")
-    print("PASS disabled rules")
+    engine = RuleEngine(desk_map={})
+    for removed in ("LOOKING_AWAY", "PHONE_USAGE", "PHONE_DETECTED", "SUSPICIOUS_MOVEMENT",
+                    "HEAD_TURN_LEFT", "HEAD_TURN_RIGHT", "WRIST_OUTSIDE_REGION"):
+        assert not engine.is_rule_enabled(removed), removed
+    for rule in ("HANDS_OFF_DESK", "PEEPING", "ITEM_EXCHANGE"):
+        assert engine.is_rule_enabled(rule)
+    print("PASS enabled/disabled rules")
+
 
 def test_yolo_pose_preservation():
-    # Check that YOLO pose adapter preserves confidence
-    from app.ai.behavior.yolo_pose import YoloPoseAdapter
-    adapter = YoloPoseAdapter()
-    # Mock YOLO result
-    class MockBoxes:
-        def __init__(self):
-            self.xyxy = np.array([[100,100,200,300]], dtype=np.float32)
-            self.conf = np.array([0.9], dtype=np.float32)
-        def __len__(self):
-            return 1
-    class MockKpts:
-        def __init__(self):
-            self.data = np.random.rand(1,17,3).astype(np.float32)
-            self.data[0,:,2] = 0.8  # confidence
-        def __len__(self):
-            return 1
-    class MockResult:
-        def __init__(self):
-            self.boxes = MockBoxes()
-            self.keypoints = MockKpts()
-    res = MockResult()
-    obs_list = adapter.convert(res, frame_id=10, timestamp=0)
-    assert len(obs_list)==1
-    assert obs_list[0].available
-    assert obs_list[0].confidence is not None
-    assert obs_list[0].nose[2] > 0  # confidence preserved
+    # Keypoint confidences from the YOLO pose model must reach BodyPoseObservation unchanged.
+    from app.ai.detector.yolo import YOLODetector
+    from app.ai.detector.models import Detection
+    result, kpts = _mock_pose_result(n=1, kpt_conf=0.8, with_non_person=False)
+    detections, _ = YOLODetector()._parse_result(result, _frame())
+    assert len(detections) == 1
+    obs = _body_analyzer().from_detection(detections[0], frame_id=10, timestamp=0.0)
+    assert obs.available
+    assert obs.confidence is not None and abs(obs.confidence - 0.8) < 1e-5
+    assert abs(obs.nose[2] - 0.8) < 1e-5  # confidence preserved
+    assert obs.left_wrist[:2] == (float(kpts[0, 9, 0]), float(kpts[0, 9, 1]))
+    # No keypoints -> unavailable, never fabricated
+    bare = Detection(bbox=BoundingBox(x1=0, y1=0, x2=10, y2=10), confidence=0.9,
+                     class_id=0, class_name="person", frame_id=1)
+    assert not _body_analyzer().from_detection(bare).available
     print("PASS YOLO pose confidence preserved")
 
 if __name__ == "__main__":

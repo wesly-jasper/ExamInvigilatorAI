@@ -69,14 +69,14 @@ for n in [20,40,60]:
 
 # 2. Real footage keypoint extraction + classifier speed
 print("\n[2] Real YOLO pose keypoints + classifier on clip5.mp4 (5 frames sample)")
-clip = pathlib.Path("sample_clips/clip5.mp4")
+clip = pathlib.Path(__file__).resolve().parent / "sample_clips" / "clip5.mp4"
 if not clip.exists():
     print("  clip5.mp4 not found, skipping real footage bench")
 else:
     try:
         from ultralytics import YOLO
         import pathlib as pl
-        model_path = pl.Path("backend/models/yolo26n-pose.pt")
+        model_path = next((p for p in (pl.Path(__file__).resolve().parent / "models" / "yolo26n-pose.pt", pl.Path(__file__).resolve().parent / "backend" / "models" / "yolo26n-pose.pt") if p.exists()), pl.Path(__file__).resolve().parent / "models" / "yolo26n-pose.pt")
         if not model_path.exists():
             print(f"  Model {model_path} not found")
         else:
@@ -131,7 +131,7 @@ try:
     import pathlib as pl
 
     # Determine if we can actually run 3840 without OOM – try 1 frame
-    clip = pathlib.Path("sample_clips/clip5.mp4")
+    clip = pathlib.Path(__file__).resolve().parent / "sample_clips" / "clip5.mp4"
     if not clip.exists():
         print("  clip not found")
     else:

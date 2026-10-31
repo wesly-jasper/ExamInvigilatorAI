@@ -20,7 +20,13 @@ from app.main import app
 
 client = TestClient(app)
 
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
+
+@pytest.mark.skipif(
+    not (_ROOT / "sample_clips" / "clip5.mp4").exists() or not (_ROOT / "models" / "yolo26n-pose.pt").exists(),
+    reason="needs sample_clips/clip5.mp4 and models/yolo26n-pose.pt",
+)
 def test_real_clip5_live_integration():
     # 1. Verify sample video list endpoint returns clip5
     res = client.get("/api/v1/video/samples")

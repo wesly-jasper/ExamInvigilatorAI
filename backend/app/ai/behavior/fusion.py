@@ -3,10 +3,8 @@ Behavior fusion - Phase 5 Foundation
 Data aggregation only, NOT malpractice decision.
 Rule Engine (Phase 6) will decide cheating.
 """
-from typing import List
-
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
+from typing import List, Optional
 
 from app.ai.behavior.schemas import (
     BehaviorObservation,
@@ -19,7 +17,10 @@ from app.ai.behavior.schemas import (
     ObjectsObservation,
     MovementObservation,
 )
+from app.ai.behavior.schemas import check_wrist_containment
 from app.ai.detector.models import BoundingBox
+from app.ai.tracker.head_pose import HeadPoseEstimator
+from app.config.settings import settings
 
 
 @dataclass(slots=True)
@@ -170,7 +171,10 @@ class BehaviorFusion:
         prolonged = eye_features.get("prolonged_eye_closure")
         trend = eye_features.get("eye_openness_trend")
 
-        gaze_state = "unknown"  # gaze is currently unavailable
+        # NOTE: gaze (gaze.py), hands (hands.py) and objects (objects.py) analyzers are NOT
+        # implemented and always report available=False, so gaze_state / hands_state /
+        # objects_state stay "unknown". Rules must not rely on them.
+        gaze_state = "unknown"
         if behavior_obs.gaze and behavior_obs.gaze.available:
             gaze_state = behavior_obs.gaze.gaze_direction or "unknown"
 
@@ -191,32 +195,11 @@ class BehaviorFusion:
 
         head_direction = "UNKNOWN"
         if behavior_obs.head_pose and behavior_obs.head_pose.available:
-            # Prefer explicit direction if present
+            # Prefer explicit direction; else derive from yaw (e.g. MediaPipe 3D) via HEAD_YAW_THRESHOLD
             if behavior_obs.head_pose.direction and behavior_obs.head_pose.direction != "UNKNOWN":
                 head_direction = behavior_obs.head_pose.direction
-            # If direction is UNKNOWN but yaw is available (e.g., MediaPipe 3D), derive via yaw threshold
             elif behavior_obs.head_pose.yaw is not None:
-                try:
-                    from app.ai.tracker.head_pose import HeadPoseEstimator as _HPE
-
-                    head_direction = _HPE.classify_direction(behavior_obs.head_pose.yaw)
-                except Exception:
-                    pass
-                # Also try MediaPipe 3D classifier if yaw is large but direction still UNKNOWN
-                if head_direction == "UNKNOWN" and behavior_obs.head_pose.yaw is not None:
-                    try:
-                        from app.config.settings import settings as _s2
-
-                        thr = float(getattr(_s2, "HEAD_YAW_THRESHOLD", 20.0))
-                        y = float(behavior_obs.head_pose.yaw)
-                        if y < -thr:
-                            head_direction = "LEFT"
-                        elif y > thr:
-                            head_direction = "RIGHT"
-                        else:
-                            head_direction = "CENTER"
-                    except Exception:
-                        pass
+                head_direction = HeadPoseEstimator.classify_direction(behavior_obs.head_pose.yaw)
 
         # Orientation handling (weighted fusion) - may be passed via orientation_result or movement_features
         orientation = "UNKNOWN"
@@ -241,8 +224,6 @@ class BehaviorFusion:
             except Exception:
                 pass
 
-        from app.ai.behavior.schemas import check_wrist_containment
-        from app.config.settings import settings
         conf_thresh = getattr(settings, "WRIST_CONFIDENCE_THRESHOLD", 0.30)
         lw_kpt = behavior_obs.body_pose.left_wrist if behavior_obs.body_pose else None
         rw_kpt = behavior_obs.body_pose.right_wrist if behavior_obs.body_pose else None
