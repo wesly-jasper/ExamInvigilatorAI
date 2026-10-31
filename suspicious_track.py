@@ -1,16 +1,27 @@
-
+import argparse
 from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from ultralytics import YOLO
 
 # --------------------------------------------------
 # Project paths
 # --------------------------------------------------
 ROOT = Path(__file__).resolve().parent
-MODEL_PATH = ROOT / "backend" / "app" / "models" / "yolo26n-pose.pt"
-VIDEO_PATH = ROOT / "backend" / "sample_clips" / "clip5.mp4"
+DEFAULT_MODEL = ROOT / "models" / "yolo26n-pose.pt"
+DEFAULT_VIDEO = ROOT / "sample_clips" / "clip5.mp4"
+
+parser = argparse.ArgumentParser(description="YOLO26n-Pose + ByteTrack heuristic pose-indicator demo")
+parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help="YOLO pose weights (default: models/yolo26n-pose.pt)")
+parser.add_argument("--video", type=Path, default=DEFAULT_VIDEO, help="Input video (default: sample_clips/clip5.mp4)")
+parser.add_argument("--device", default=None, help="Inference device, e.g. 0 or cpu (default: CUDA if available, else CPU)")
+args = parser.parse_args()
+
+MODEL_PATH = args.model.resolve()
+VIDEO_PATH = args.video.resolve()
+DEVICE = args.device or (0 if torch.cuda.is_available() else "cpu")
 
 if not MODEL_PATH.is_file():
     raise FileNotFoundError(f"Model not found: {MODEL_PATH}")
@@ -23,7 +34,6 @@ if not VIDEO_PATH.is_file():
 # --------------------------------------------------
 CONFIDENCE = 0.20
 IMAGE_SIZE = 1568
-DEVICE = 0  # First CUDA GPU
 KEYPOINT_CONFIDENCE = 0.35
 
 # COCO keypoint indices:
@@ -157,11 +167,10 @@ try:
             verbose=False,
         )[0]
 
-        # Draw YOLO boxes and pose skeletons.
-        # Smaller boxes, confidence labels, and pose skeletons.
+        # Draw pose skeletons only; boxes are drawn below, colour-coded by status.
         annotated = result.plot(
             labels=False,
-            boxes=True,
+            boxes=False,
             kpt_radius=3,
             kpt_line=True,
         )

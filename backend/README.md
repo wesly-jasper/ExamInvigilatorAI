@@ -1,16 +1,16 @@
 # Backend
 
-The FastAPI backend stores violation records and evidence in SQLite. By default,
-the database is created at `backend/data/invigilation.sqlite3`; set
-`DATABASE_PATH` to choose another path. The `violations` table stores event data,
-and the `evidence` table stores JSON metadata plus the original MP4 as a BLOB.
+FastAPI service for ExamInvigilationAI. Setup, configuration, run commands and
+the rule summary are documented in the [root README](../README.md).
 
-Evidence is still written under `clips/evidence/` for compatibility with existing
-tools. The API reads evidence from SQLite, so event history and evidence remain
-available after the backend restarts.
-
-Run from the project root after installing the root `requirements.txt`:
+Quick start (after installing `backend/requirements-dev.txt` from the repo root):
 
 ```powershell
-uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+cd backend
+uvicorn app.main:app --reload --port 8000
 ```
+
+Violation records and evidence metadata are stored in SQLite at
+`DATABASE_PATH` (default `backend/data/invigilation.sqlite3`, relative to the
+repository root); evidence clips are written under `EVIDENCE_DIR`
+(default `clips/evidence/`).

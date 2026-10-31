@@ -1,89 +1,133 @@
 """
-Rolling Original Frame Buffer - Phase 7
-Thread-safe, time-based rolling buffer for original unmodified frames.
-Stores ORIGINAL frames at ingestion (before processing queue), not annotated.
+Rolling Original Frame Buffer.
+
+Thread-safe, time-based rolling buffer of ORIGINAL (unannotated) frames used to
+cut evidence clips. To bound memory, frames are stored JPEG-encoded and decoded
+lazily when a consumer reads ``frame.image``. Frames pinned for an event survive
+rolling eviction, but each pin keeps at most ``max_pin_seconds`` of footage.
 """
 import threading
-import copy
 import time
 from collections import deque
-from typing import Dict, List, Optional
-from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+from loguru import logger
 
 from app.ai.video.frame import Frame
+
+
+class BufferedFrame:
+    """Frame-compatible record holding a JPEG; ``image`` decodes on access."""
+
+    __slots__ = ("_jpeg", "_raw", "frame_id", "timestamp", "fps", "source_id", "metadata", "shape")
+
+    def __init__(self, image: np.ndarray, frame_id: int, timestamp: float, fps: float,
+                 source_id: str, metadata: Optional[dict], jpeg_quality: int):
+        self.frame_id = frame_id
+        self.timestamp = float(timestamp)
+        self.fps = float(fps)
+        self.source_id = source_id
+        self.metadata: Dict[str, Any] = dict(metadata) if metadata else {}
+        self.shape = tuple(image.shape)
+        self._jpeg: Optional[bytes] = None
+        self._raw: Optional[np.ndarray] = None
+        ok, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+        if ok:
+            self._jpeg = buf.tobytes()
+        else:  # pragma: no cover - encoding failure is exceptional
+            self._raw = image.copy()
+
+    @property
+    def image(self) -> np.ndarray:
+        if self._raw is not None:
+            return self._raw
+        return cv2.imdecode(np.frombuffer(self._jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+    @property
+    def nbytes(self) -> int:
+        return len(self._jpeg) if self._jpeg is not None else int(self._raw.nbytes)
+
+    def to_frame(self) -> Frame:
+        return Frame(image=self.image, frame_id=self.frame_id, timestamp=self.timestamp,
+                     fps=self.fps, source_id=self.source_id, metadata=dict(self.metadata))
 
 
 class RollingOriginalBuffer:
     """
     Thread-safe rolling buffer for original evidence frames.
 
-    - Time-based eviction (retention_seconds), not just count
-    - Stores deep copy of image to avoid mutation
-    - Never stores annotated/resized frames - caller must pass original
-    - Supports concurrent add/get
+    - Time-based eviction (retention_seconds)
+    - Frames stored JPEG-encoded (independent copy; incoming frame never mutated)
+    - Pinned events keep frames from their start, capped to max_pin_seconds
     """
 
-    def __init__(self, retention_seconds: float = 3.0):
+    def __init__(
+        self,
+        retention_seconds: float = 3.0,
+        jpeg_quality: int | None = None,
+        max_pin_seconds: float | None = None,
+    ):
+        from app.config.settings import settings
+
         self.retention_seconds = float(retention_seconds)
+        self.jpeg_quality = int(jpeg_quality if jpeg_quality is not None else settings.EVIDENCE_JPEG_QUALITY)
+        if max_pin_seconds is None:
+            max_pin_seconds = (
+                float(settings.EVIDENCE_PRE_SECONDS)
+                + float(settings.MAX_EVENT_EVIDENCE_SECONDS)
+                + float(settings.EVIDENCE_POST_SECONDS)
+            )
+        self.max_pin_seconds = float(max_pin_seconds)
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
-        self._frames: deque[Frame] = deque()
-        # event_id -> frame_id -> Frame; pinned frames survive rolling eviction.
-        self._pinned_events: Dict[str, Dict[int, Frame]] = {}
+        self._frames: deque[BufferedFrame] = deque()
+        # event_id -> {frame_id: frame} in time order; survives rolling eviction.
+        self._pinned_events: Dict[str, Dict[int, BufferedFrame]] = {}
         self._pin_start_times: Dict[str, float] = {}
         self._closed = False
-        # For quick stats
         self._total_added = 0
 
     def add(self, frame: Frame) -> None:
-        """Add original frame (thread-safe). Copies image to prevent mutation."""
+        """Add an original frame (thread-safe)."""
         if frame is None or frame.image is None:
             return
-        # Deep copy image to preserve original
-        try:
-            image_copy = frame.image.copy()
-        except Exception:
-            image_copy = frame.image
-        # Create Frame copy (preserve original fields, but with copied image)
-        # Do NOT mutate incoming frame; store independent copy
-        stored = Frame(
-            image=image_copy,
-            frame_id=frame.frame_id,
-            timestamp=float(frame.timestamp),
-            fps=float(frame.fps),
-            source_id=frame.source_id,
-            metadata=dict(frame.metadata) if frame.metadata else {},
+        stored = BufferedFrame(
+            frame.image, frame.frame_id, frame.timestamp, frame.fps, frame.source_id,
+            frame.metadata, self.jpeg_quality,
         )
         with self._lock:
             self._frames.append(stored)
             self._total_added += 1
-            # Keep qualifying frames for any event currently being preserved.
-            for event_id, start_time in self._pin_start_times.items():
-                if stored.timestamp >= start_time:
-                    self._pinned_events[event_id][stored.frame_id] = stored
-            # Evict old frames time-based: keep frames where newest.timestamp - oldest.timestamp <= retention
-            # Use stored's timestamp as newest
             newest_ts = stored.timestamp
-            while len(self._frames) > 1:
-                oldest_ts = self._frames[0].timestamp
-                if (newest_ts - oldest_ts) > self.retention_seconds:
-                    self._frames.popleft()
-                else:
-                    break
+            pin_floor = newest_ts - self.max_pin_seconds
+            for event_id, start_time in self._pin_start_times.items():
+                pinned = self._pinned_events[event_id]
+                if stored.timestamp >= start_time:
+                    pinned[stored.frame_id] = stored
+                # Cap each pin to the maximum evidence window; drop oldest.
+                while pinned:
+                    oldest_id = next(iter(pinned))
+                    if pinned[oldest_id].timestamp < pin_floor:
+                        del pinned[oldest_id]
+                    else:
+                        break
+            while len(self._frames) > 1 and (newest_ts - self._frames[0].timestamp) > self.retention_seconds:
+                self._frames.popleft()
             self._condition.notify_all()
 
-    def get_range(self, start_time: float, end_time: float) -> List[Frame]:
-        """
-        Get frames where timestamp in [start_time, end_time] inclusive.
-        Returns copies list (references to stored frames, but caller should not mutate image).
-        Thread-safe.
-        """
+    # Alias for callers using list-like naming.
+    append = add
+
+    def get_range(self, start_time: float, end_time: float) -> List[BufferedFrame]:
+        """Frames with timestamp in [start_time, end_time], sorted by time."""
         with self._lock:
             merged = {f.frame_id: f for f in self._frames}
             for event_frames in self._pinned_events.values():
                 merged.update(event_frames)
             result = [f for f in merged.values() if start_time <= f.timestamp <= end_time]
-            return sorted(result, key=lambda f: (f.timestamp, f.frame_id))
+        return sorted(result, key=lambda f: (f.timestamp, f.frame_id))
 
     def pin_event(self, event_id: str, start_time: float) -> int:
         """Preserve existing and future frames from start_time until release_event()."""
@@ -92,16 +136,16 @@ class RollingOriginalBuffer:
             raise ValueError("event_id must not be empty")
         start_time = float(start_time)
         with self._lock:
-            if self._closed:
-                raise RuntimeError("Cannot pin frames after buffer completion")
             previous = self._pin_start_times.get(key)
             earliest = min(previous, start_time) if previous is not None else start_time
             self._pin_start_times[key] = earliest
             frames = self._pinned_events.setdefault(key, {})
-            for frame in self._frames:
-                if frame.timestamp >= earliest:
-                    frames[frame.frame_id] = frame
-            return len(frames)
+            existing = [f for f in self._frames if f.timestamp >= earliest and f.frame_id not in frames]
+            if existing:
+                # Rebuild to keep time order.
+                combined = sorted(list(frames.values()) + existing, key=lambda f: (f.timestamp, f.frame_id))
+                self._pinned_events[key] = {f.frame_id: f for f in combined}
+            return len(self._pinned_events[key])
 
     def release_event(self, event_id: str) -> int:
         """Release retained frames for a completed evidence event."""
@@ -111,30 +155,33 @@ class RollingOriginalBuffer:
             self._pin_start_times.pop(key, None)
             return len(frames)
 
+    def release_all(self) -> None:
+        with self._lock:
+            self._pinned_events.clear()
+            self._pin_start_times.clear()
+
     def update_frame_metadata(self, frame_id: int, values: dict) -> bool:
         """Attach analysis results to an already buffered source frame."""
         with self._lock:
-            found = False
-            merged = {id(frame): frame for frame in self._frames}
-            for event_frames in self._pinned_events.values():
-                merged.update({id(frame): frame for frame in event_frames.values()})
-            for frame in merged.values():
+            # Newest frames are at the right; search from the end.
+            for frame in reversed(self._frames):
                 if frame.frame_id == frame_id:
-                    if frame.metadata is None:
-                        frame.metadata = {}
                     frame.metadata.update(values)
-                    found = True
-            return found
+                    return True
+            for event_frames in self._pinned_events.values():
+                frame = event_frames.get(frame_id)
+                if frame is not None:
+                    frame.metadata.update(values)
+                    return True
+            return False
 
-    def get_all(self) -> List[Frame]:
+    def get_all(self) -> List[BufferedFrame]:
         with self._lock:
             return list(self._frames)
 
     def get_latest_timestamp(self) -> Optional[float]:
         with self._lock:
-            if self._frames:
-                return self._frames[-1].timestamp
-            return None
+            return self._frames[-1].timestamp if self._frames else None
 
     def wait_until(self, timestamp: float, timeout: Optional[float] = None) -> bool:
         """Wait for a target media timestamp, or return when capture is complete."""
@@ -159,9 +206,7 @@ class RollingOriginalBuffer:
 
     def get_earliest_timestamp(self) -> Optional[float]:
         with self._lock:
-            if self._frames:
-                return self._frames[0].timestamp
-            return None
+            return self._frames[0].timestamp if self._frames else None
 
     def size(self) -> int:
         with self._lock:
@@ -181,12 +226,25 @@ class RollingOriginalBuffer:
         with self._lock:
             return any(f.frame_id == frame_id for f in self._frames)
 
+    def memory_bytes(self) -> int:
+        with self._lock:
+            seen = {id(f): f for f in self._frames}
+            for frames in self._pinned_events.values():
+                seen.update({id(f): f for f in frames.values()})
+        return sum(f.nbytes for f in seen.values())
+
     def get_info(self) -> dict:
         with self._lock:
-            return {
+            info = {
                 "retention_seconds": self.retention_seconds,
                 "size": len(self._frames),
                 "total_added": self._total_added,
                 "earliest": self._frames[0].timestamp if self._frames else None,
                 "latest": self._frames[-1].timestamp if self._frames else None,
+                "pinned_events": len(self._pinned_events),
             }
+        try:
+            info["memory_bytes"] = self.memory_bytes()
+        except Exception as exc:
+            logger.debug(f"memory_bytes failed: {exc}")
+        return info

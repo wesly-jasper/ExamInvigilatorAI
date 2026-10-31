@@ -1,5 +1,5 @@
 """
-Hands perception - Phase 5 Foundation
+Hands perception - NOT IMPLEMENTED (stub; always available=False).
 Expected: left/right wrist, hand landmarks, hand bbox, hand movement
 No verified model currently available - returns unavailable.
 Do NOT generate fake landmarks.

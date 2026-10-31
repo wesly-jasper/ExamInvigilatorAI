@@ -154,7 +154,7 @@ class HandsObservation:
 
 @dataclass(slots=True)
 class ObjectsObservation:
-    """Prohibited objects per student ROI."""
+    """Prohibited objects per student ROI. Object detection is removed; always available=False."""
 
     available: bool = False
     # List of detected objects near this student

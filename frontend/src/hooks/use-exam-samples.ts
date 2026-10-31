@@ -10,10 +10,19 @@ export function useExamSamples() {
   useEffect(() => {
     let active = true;
     void fetchSampleVideos()
-      .then((videos) => { if (active) setSamples(videos); })
-      .catch((cause: unknown) => { if (active) setError(cause instanceof Error ? cause.message : "Could not load exam videos."); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+      .then((videos) => {
+        if (active) setSamples(videos);
+      })
+      .catch((cause: unknown) => {
+        if (active)
+          setError(cause instanceof Error ? cause.message : "Could not load exam videos.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   return { samples, loading, error };

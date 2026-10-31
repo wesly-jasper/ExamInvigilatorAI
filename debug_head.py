@@ -13,7 +13,7 @@ from app.ai.tracker.head_pose import HeadPoseEstimator, classify_head_direction
 from app.ai.behavior.schemas import check_wrist_containment
 from app.ai.video.frame import Frame
 
-video_path = "sample_clips/clip5.mp4"
+video_path = str(pathlib.Path(__file__).resolve().parent / "sample_clips" / "clip5.mp4")
 cap = cv2.VideoCapture(video_path)
 cap.set(cv2.CAP_PROP_POS_FRAMES, 500)  # jump to middle where heads may turn
 ok, frame_img = cap.read()
