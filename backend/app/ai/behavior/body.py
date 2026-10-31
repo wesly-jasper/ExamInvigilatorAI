@@ -37,7 +37,15 @@ class BodyPoseAnalyzer:
         self.iou = iou
         self.imgsz = imgsz
         self.model = None
-        self._load_model()
+        # Loaded on first analyze_frame(); from_detection() needs no model, so the
+        # live/visualisation paths never pay for a second YOLO load.
+        self._load_attempted = False
+
+    def _ensure_model(self):
+        if not self._load_attempted:
+            self._load_attempted = True
+            self._load_model()
+        return self.model
 
     def _load_model(self):
         """Load YOLO26n-Pose if available - check installed version and local checkpoint."""
@@ -191,7 +199,7 @@ class BodyPoseAnalyzer:
 
         This is the efficient path: 1 inference per frame vs 60 per-ROI inferences.
         """
-        if self.model is None:
+        if self._ensure_model() is None:
             return []
 
         try:

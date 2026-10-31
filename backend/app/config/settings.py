@@ -1,3 +1,4 @@
+import logging
 from functools import lru_cache
 from pathlib import Path
 
@@ -26,6 +27,8 @@ class Settings(BaseSettings):
     DEVICE: str = "cuda"
     CONFIDENCE_THRESHOLD: float = 0.20
     YOLO_IMAGE_SIZE: int = 1536
+    # Inference size used instead when running on CPU (1536 on CPU is ~1 fps).
+    YOLO_IMAGE_SIZE_CPU: int = 640
     YOLO_CONFIDENCE: float = 0.20
     YOLO_IOU: float = 0.65
     # Only honoured on CUDA; use resolve_half().
@@ -44,7 +47,7 @@ class Settings(BaseSettings):
     EVIDENCE_POST_SECONDS: float = 5.0
     # Rolling buffer retention (frames are stored JPEG-encoded).
     EVIDENCE_BUFFER_SECONDS: float = 20.0
-    EVIDENCE_JPEG_QUALITY: int = 85
+    EVIDENCE_JPEG_QUALITY: int = 80
     # Upper bound of event activity kept pinned for a single evidence clip.
     MAX_EVENT_EVIDENCE_SECONDS: float = 30.0
     EVIDENCE_RETENTION_DAYS: int = 14
@@ -109,6 +112,9 @@ class Settings(BaseSettings):
     MEDIAPIPE_FACE_CROP_PADDING: int = 20
     MEDIAPIPE_HEAD_POSE_INTERVAL: int = 5
     MEDIAPIPE_MAX_FACES_PER_FRAME: int = 8
+    # ReID device: "auto" follows DEVICE (OSNet on CUDA when torchreid + weights are
+    # available, else colour histogram); "cpu" forces the colour histogram.
+    REID_DEVICE: str = "auto"
     # Width of the annotated live stream / replay video (source frames are downscaled).
     ANNOTATED_MAX_WIDTH: int = 1280
     # Live analysis runs on every Nth source frame (evidence clips keep all frames).
@@ -163,6 +169,9 @@ def resolve_device() -> str:
             import torch
 
             if not torch.cuda.is_available():
+                logging.getLogger(__name__).warning(
+                    "DEVICE=%s requested but CUDA is unavailable; falling back to CPU", device
+                )
                 return "cpu"
         except Exception:  # torch missing/broken -> CPU is the only safe choice
             return "cpu"
@@ -173,3 +182,16 @@ def resolve_half() -> bool:
     """FP16 inference is only valid on CUDA devices."""
     device = resolve_device()
     return bool(settings.YOLO_HALF) and device != "cpu" and device != "mps"
+
+
+def resolve_reid_device() -> str:
+    """Device for the ReID extractor (see REID_DEVICE)."""
+    configured = str(settings.REID_DEVICE or "auto").strip().lower()
+    return resolve_device() if configured == "auto" else configured
+
+
+def resolve_image_size() -> int:
+    """YOLO inference size for the resolved device (smaller on CPU)."""
+    if resolve_device() == "cpu":
+        return min(int(settings.YOLO_IMAGE_SIZE), int(settings.YOLO_IMAGE_SIZE_CPU))
+    return int(settings.YOLO_IMAGE_SIZE)

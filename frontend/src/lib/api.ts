@@ -80,6 +80,29 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+/** Backoff between attempts for polling requests (~7.5 s of tolerance in total). */
+const TRANSIENT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000];
+
+/** Network failures and 5xx responses; 4xx (e.g. 404 session gone) are final. */
+function isTransientError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === "AbortError") return false;
+  if (error instanceof ApiError) return error.status >= 500;
+  return error instanceof TypeError; // fetch() network failure
+}
+
+/** `request` that retries transient failures, so one blip doesn't end a live analysis. */
+async function requestWithRetry<T>(path: string, init?: RequestInit): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await request<T>(path, init);
+    } catch (error) {
+      const delay = TRANSIENT_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || init?.signal?.aborted || !isTransientError(error)) throw error;
+      await sleep(delay, init?.signal ?? undefined);
+    }
+  }
+}
+
 /** Resolves after `ms`, or immediately when `signal` aborts (the timer is cleared). */
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -513,7 +536,7 @@ export function analyzeMediaWithLiveSession(
     const statusPath = `/api/v1/live/${encodeURIComponent(currentSessionId)}/status`;
     let status: LiveStatus;
     do {
-      status = await request<LiveStatus>(statusPath, { signal });
+      status = await requestWithRetry<LiveStatus>(statusPath, { signal });
       const framesProcessed = status.frames_processed ?? status.frame_id;
       const totalFrames = status.total_frames ?? started.total_frames ?? null;
       const liveStudents = status.students.map(toLiveStudent);
@@ -542,7 +565,9 @@ export function analyzeMediaWithLiveSession(
 
     // Evidence clips are written shortly after the session ends; wait briefly for them.
     const violationsPath = `/api/v1/sessions/${encodeURIComponent(currentSessionId)}/violations?limit=1000`;
-    let payload = await request<{ violations: RawViolation[] }>(violationsPath, { signal });
+    let payload = await requestWithRetry<{ violations: RawViolation[] }>(violationsPath, {
+      signal,
+    });
     for (let attempt = 0; attempt < 7; attempt += 1) {
       if (
         cancelled ||
@@ -552,7 +577,7 @@ export function analyzeMediaWithLiveSession(
         break;
       await sleep(500, signal);
       if (cancelled) break;
-      payload = await request<{ violations: RawViolation[] }>(violationsPath, { signal });
+      payload = await requestWithRetry<{ violations: RawViolation[] }>(violationsPath, { signal });
     }
     if (cancelled) return;
     callbacks.onComplete({
