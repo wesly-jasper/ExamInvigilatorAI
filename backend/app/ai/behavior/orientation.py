@@ -487,15 +487,14 @@ class OrientationEstimator:
         if left_ear is None and right_ear is None:
             return None
 
-        # Single-ear fallback: if only one ear visible, strong
-        # indicator that the person is turned toward that side
+        # Single-ear fallback: one ear hidden behind the head is a strong turn.
+        # Nose towards IMAGE-LEFT (LEFT, negative) exposes the person's LEFT ear
+        # and hides the right one (see app.ai.tracker.head_pose).
         if left_ear is not None and right_ear is None:
-            # Only left ear visible → facing RIGHT (left ear exposed)
-            return 0.5
+            return -0.5
 
         if right_ear is not None and left_ear is None:
-            # Only right ear visible → facing LEFT (right ear exposed)
-            return -0.5
+            return 0.5
 
         # Both ears present
         dist_left = math.hypot(

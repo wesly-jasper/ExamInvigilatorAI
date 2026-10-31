@@ -201,6 +201,10 @@ All settings live in `backend/app/config/settings.py` and can be overridden in
 | `HANDS_OFF_YELLOW` / `HANDS_OFF_RED` | `2.0` / `3.0` | Hands-off-desk warning / violation seconds |
 | `PEEPING_YELLOW` / `PEEPING_RED` | `2.0` / `3.0` | Peeping warning / violation seconds |
 | `ITEM_EXCHANGE_YELLOW` / `ITEM_EXCHANGE_RED` | `1.5` / `2.0` | Item-exchange warning / violation seconds |
+| `ITEM_EXCHANGE_WRIST_DISTANCE` | `0.25` | Without desk calibration: wrists closer than this x person-box width count as an exchange (`0` disables) |
+| `WRIST_REACH_MARGIN` | `0.75` | Without desk calibration: a wrist this many shoulder-widths beyond the shoulders is "off the desk" |
+| `WRIST_OUTSIDE_WARNING_SECONDS` / `WRIST_OUTSIDE_CONFIRM_SECONDS` | `5` / `10` | Hands-off warning / violation seconds **when desk calibration is used** |
+| `RULE_GAP_RESET_SECONDS` | `1.0` | A student lost/occluded longer than this restarts their rule timers |
 | `DESK_CALIBRATION_FILE` | unset | Optional desk polygon map (see below) |
 | `DEBUG` | `false` | Debug logging |
 
@@ -212,9 +216,9 @@ All settings live in `backend/app/config/settings.py` and can be overridden in
 
 | Rule | Trigger | Warning | Violation |
 |---|---|---|---|
-| `HANDS_OFF_DESK` | Wrists outside the student's desk/work area | 2 s | 3 s |
+| `HANDS_OFF_DESK` | A wrist reaching sideways beyond the student's shoulders (or, with desk calibration, off their desk polygon) | 2 s (desk: 5 s) | 3 s (desk: 10 s) |
 | `PEEPING` | Head turned towards a neighbour | 2 s | 3 s |
-| `ITEM_EXCHANGE` | Wrists of neighbouring students close together (passing an object) | 1.5 s | 2 s |
+| `ITEM_EXCHANGE` | A wrist close to a neighbouring student's wrist (or, with desk calibration, inside a neighbour's desk polygon) | 1.5 s | 2 s |
 
 Each event follows a **warning → violation → ended** lifecycle: a condition
 held for the warning time raises a warning (YELLOW); if it persists to the
@@ -222,12 +226,19 @@ violation time it becomes a violation (RED) and an evidence clip is recorded;
 when the condition clears the event is marked ended. There is **no phone /
 object-detection rule**.
 
+Only incidents that reached RED are listed and counted as violations by
+`/api/v1/violations` and the summary; YELLOW-only warnings are still stored and
+shown in the live feed (`include_warnings=true` lists them too). A student who is
+lost or occluded for more than `RULE_GAP_RESET_SECONDS` starts their timers again
+when seen, so time spent hidden never counts towards a violation.
+
 ---
 
 ## Desk calibration (optional)
 
-By default no desk map is loaded and hand containment is estimated from each
-student's bounding box. For a fixed camera you can supply desk polygons:
+By default no desk map is loaded: hands-off uses the reach region around each
+student's shoulders and item exchange uses wrist-to-wrist distance. For a fixed
+camera you can supply desk polygons instead:
 
 1. Copy `calibration/desks.example.json` to e.g. `calibration/desks.json` and
    edit the polygons. Format: a list of

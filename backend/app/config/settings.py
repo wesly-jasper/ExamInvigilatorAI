@@ -64,8 +64,13 @@ class Settings(BaseSettings):
     PEEPING_RED: float = 3.0
     ITEM_EXCHANGE_YELLOW: float = 1.5
     ITEM_EXCHANGE_RED: float = 2.0
+    # Without desk calibration: exchange = a wrist within this fraction of the
+    # (mean) person-box width of a neighbour's wrist. 0 disables the fallback.
+    ITEM_EXCHANGE_WRIST_DISTANCE: float = 0.25
 
     HEAD_YAW_THRESHOLD: float = 20.0
+    # 3D head pose: pitch in degrees (positive = down) above which the head is DOWN.
+    HEAD_PITCH_DOWN_THRESHOLD: float = 25.0
     # Peeping is judged against each student's own normal head yaw, not the
     # camera axis: with an angled classroom camera, students facing the board
     # already show 25-45 deg of yaw. Set PEEPING_RELATIVE_YAW=false for the old
@@ -81,6 +86,14 @@ class Settings(BaseSettings):
     # Legacy alias of HANDS_OFF_YELLOW (kept in sync when not set explicitly).
     WRIST_OUTSIDE_DURATION_SECONDS: float | None = None
     WRIST_CONFIDENCE_THRESHOLD: float = 0.30
+    # Bbox-mode hands-off: a wrist counts as OUTSIDE when it is more than this many
+    # shoulder-widths beyond the shoulder span (reaching sideways).
+    WRIST_REACH_MARGIN: float = 0.75
+    # Keep a running hands-off incident alive across this much wrist dropout (UNKNOWN).
+    HANDS_OFF_UNKNOWN_GRACE_SECONDS: float = 0.5
+    # A track that was not CONFIRMED (lost/occluded) for longer than this restarts its
+    # rule timers when re-confirmed; open incidents end at the last confirmed frame.
+    RULE_GAP_RESET_SECONDS: float = 1.0
 
     # Desk calibration is opt-in: only loaded when this is set.
     DESK_CALIBRATION_FILE: str | None = None
