@@ -1,4 +1,5 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -11,11 +12,12 @@ async def lifespan(app: FastAPI):
     app_logger.info("Starting ExamInvigilatorAI...")
     from app.services.violation_service import violation_service
 
-    try:
-        # Evidence retention runs off the event loop.
-        await asyncio.to_thread(violation_service.cleanup_old_evidence)
-    except Exception as exc:
-        app_logger.warning(f"Startup evidence cleanup failed: {exc}")
+    if os.environ.get("INVIGILATION_TESTING") != "1":
+        try:
+            # Evidence retention runs off the event loop.
+            await asyncio.to_thread(violation_service.cleanup_old_evidence)
+        except Exception as exc:
+            app_logger.warning(f"Startup evidence cleanup failed: {exc}")
 
     yield
 

@@ -14,9 +14,9 @@ Pipeline (matches backend/app/ai/detector/yolo.py + tracker/manager.py + behavio
   -> BodyPoseAnalyzer.from_detection (zero extra inference) -> TemporalHistory append -> Fusion -> RuleEngine
 
 Usage:
-  python visualize_invigilation.py
-  python visualize_invigilation.py --video sample_clips/clip5.mp4 --max-frames 300
-  python visualize_invigilation.py --video sample_clips/clip5.mp4 --max-frames 500 --headless --output clips/visual_invigilation_demo.mp4
+  python scripts/visualize_invigilation.py
+  python scripts/visualize_invigilation.py --video sample_clips/clip5.mp4 --max-frames 300
+  python scripts/visualize_invigilation.py --video sample_clips/clip5.mp4 --max-frames 500 --headless --output clips/visual_invigilation_demo.mp4
 """
 import argparse
 import pathlib
@@ -26,7 +26,7 @@ import cv2
 import numpy as np
 
 # Ensure backend modules can be imported
-_proj_root = pathlib.Path(__file__).resolve().parent
+_proj_root = pathlib.Path(__file__).resolve().parents[1]
 _backend_dir = _proj_root / "backend"
 if str(_backend_dir) not in sys.path:
     sys.path.insert(0, str(_backend_dir))

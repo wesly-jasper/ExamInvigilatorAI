@@ -40,10 +40,8 @@ ExamInvigilationAI/
 ├── models/                      YOLO weights (not tracked; see below)
 ├── sample_clips/                input videos (not tracked)
 ├── clips/                       generated evidence / demo output (not tracked)
-├── scripts/                     benchmarks and manual validation scripts
+├── scripts/                     demo / visualisation scripts, benchmarks and manual checks
 ├── tests/                       pytest suite
-├── detect_only.py, person_detection_tracking_demo.py, suspicious_track.py,
-│   visualize_invigilation.py    standalone demo / visualisation scripts
 ├── .env.example
 └── requirements.txt             -> backend/requirements.txt
 ```
@@ -161,7 +159,10 @@ pytest
 ```
 
 Tests that need model weights or sample videos are skipped when those files
-are absent (CI sets `INVIGILATION_TESTING=1`).
+are absent (CI sets `INVIGILATION_TESTING=1`). `tests/conftest.py` points the
+database, evidence, uploads, processed videos and logs at a temporary
+directory and disables retention cleanup, so running the suite never touches
+your real data.
 
 ### Demo scripts
 
@@ -169,10 +170,10 @@ Standalone OpenCV demos (no backend needed), defaulting to
 `models/yolo26n-pose.pt` and `sample_clips/clip5.mp4`:
 
 ```bash
-python detect_only.py                    # pose detection only
-python person_detection_tracking_demo.py # detection + ByteTrack
-python suspicious_track.py --video path/to/clip.mp4 --device cpu
-python visualize_invigilation.py --video sample_clips/clip5.mp4 --max-frames 300
+python scripts/detect_only.py                    # pose detection only
+python scripts/person_detection_tracking_demo.py # detection + ByteTrack
+python scripts/suspicious_track.py --video path/to/clip.mp4 --device cpu
+python scripts/visualize_invigilation.py --video sample_clips/clip5.mp4 --max-frames 300
 ```
 
 `--model`, `--video` and `--device` (default: CUDA if available, else CPU)

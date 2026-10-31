@@ -10,6 +10,7 @@ import tempfile
 import pathlib
 import uuid
 import numpy as np
+import pytest
 import cv2
 
 from fastapi.testclient import TestClient
@@ -45,32 +46,16 @@ def make_frame(fid, ts, w=320, h=240):
     img = np.full((h,w,3), fid%255, dtype=np.uint8)
     return Frame(image=img, frame_id=fid, timestamp=float(ts), fps=25.0, source_id="cam0")
 
-# Setup temp evidence base for all tests
-TMP_BASE = pathlib.Path(tempfile.gettempdir()) / "phase8_test_evidence"
-if TMP_BASE.exists():
-    shutil.rmtree(TMP_BASE, ignore_errors=True)
-TMP_BASE.mkdir(parents=True, exist_ok=True)
-# Patch global service to use TMP_BASE
-orig_base = violation_service.base_dir
-violation_service.base_dir = TMP_BASE
-violation_service.clear()
+@pytest.fixture(autouse=True, scope="module")
+def isolated_evidence_dir(tmp_path_factory):
+    """Point the shared violation service at a temp evidence dir; restore afterwards."""
+    original_base = violation_service.base_dir
+    violation_service.base_dir = tmp_path_factory.mktemp("phase8_evidence")
+    violation_service.clear()
+    yield violation_service.base_dir
+    violation_service.clear()
+    violation_service.base_dir = original_base
 
-passed=0
-failed=0
-def run(fn):
-    global passed, failed
-    try:
-        fn()
-        print(f"PASS {fn.__name__}")
-        passed+=1
-    except AssertionError as e:
-        print(f"FAIL {fn.__name__}: {e}")
-        import traceback; traceback.print_exc()
-        failed+=1
-    except Exception as e:
-        print(f"ERROR {fn.__name__}: {e}")
-        import traceback; traceback.print_exc()
-        failed+=1
 
 # 1. Event registration
 def test_1_registration():
@@ -215,12 +200,12 @@ def test_13_evidence_available():
         buf.add(make_frame(i, 100+i*0.04))
     ev,_ = make_event(event_id="ev_avail", start=101, end=102)
     violation_service.register_event(ev, session_id="sess_avail")
-    mgr = EvidenceManager(buf, base_output_dir=TMP_BASE, wait_timeout_seconds=0.5)
+    mgr = EvidenceManager(buf, base_output_dir=violation_service.base_dir, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_avail", wait_for_post=False)
     # original_evidence_path is relative to the evidence root, never absolute
     rel = meta["original_evidence_path"]
     assert rel == "sess_avail/ev_avail/original_evidence.mp4"
-    assert (TMP_BASE / rel).exists()
+    assert (violation_service.base_dir / rel).exists()
     r = client.get("/api/v1/violations/ev_avail/evidence")
     assert r.status_code == 200
     j = r.json()
@@ -248,7 +233,7 @@ def test_15_metadata():
         buf.add(make_frame(i, 100+i*0.04))
     ev,_ = make_event(event_id="meta1", start=101, end=102)
     violation_service.register_event(ev, session_id="sess_meta")
-    mgr = EvidenceManager(buf, base_output_dir=TMP_BASE, wait_timeout_seconds=0.5)
+    mgr = EvidenceManager(buf, base_output_dir=violation_service.base_dir, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_meta", wait_for_post=False)
     r = client.get("/api/v1/violations/meta1/metadata")
     assert r.status_code == 200
@@ -272,7 +257,7 @@ def test_16_video():
         buf.add(make_frame(i, 100+i*0.04))
     ev,_ = make_event(event_id="vid1", start=101, end=102)
     violation_service.register_event(ev, session_id="sess_vid")
-    mgr = EvidenceManager(buf, base_output_dir=TMP_BASE, wait_timeout_seconds=0.5)
+    mgr = EvidenceManager(buf, base_output_dir=violation_service.base_dir, wait_timeout_seconds=0.5)
     mgr.create_evidence(ev, session_id="sess_vid", wait_for_post=False)
     r = client.get("/api/v1/violations/vid1/evidence/video")
     assert r.status_code == 200
@@ -398,7 +383,7 @@ def test_24_schema():
 # Integration test
 def test_integration_full():
     violation_service.clear()
-    tmp = TMP_BASE
+    tmp = violation_service.base_dir
     buf = RollingOriginalBuffer(retention_seconds=5.0)
     for i in range(80):
         buf.add(make_frame(i, 100+i*0.04))
@@ -439,14 +424,3 @@ def test_session_query():
     assert r.json()["violations"][0]["session_id"] == "sessA"
     r = client.get("/api/v1/sessions/sessB/violations?limit=10")
     assert r.json()["total"] == 1
-
-if __name__ == "__main__":
-    tests = [v for k,v in globals().items() if k.startswith("test_")]
-    for t in tests:
-        run(t)
-    print(f"\n{passed}/{len(tests)} PASS, {failed} FAIL")
-    # Restore original base
-    violation_service.base_dir = orig_base
-    violation_service.clear()
-    if failed:
-        import sys; sys.exit(1)

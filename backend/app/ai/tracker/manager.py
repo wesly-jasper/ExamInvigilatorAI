@@ -665,7 +665,8 @@ class TrackingManager:
             return set()
         valid = cost_matrix < GATE_COST
         sorted_costs = np.sort(np.where(valid, cost_matrix, np.inf), axis=0)
-        band = np.isfinite(sorted_costs[1]) & ((sorted_costs[1] - sorted_costs[0]) < ambiguity_band)
+        with np.errstate(invalid="ignore"):  # inf - inf for fully gated columns; masked by isfinite
+            band = np.isfinite(sorted_costs[1]) & ((sorted_costs[1] - sorted_costs[0]) < ambiguity_band)
         ious = iou_matrix(CostCalculator.track_boxes(self.tracks), boxes_to_array([d.bbox for d in detections]))
         crowded = (ious > ambiguity_iou).sum(axis=0) >= 2
         return {int(j) for j in np.flatnonzero(band | crowded)}
