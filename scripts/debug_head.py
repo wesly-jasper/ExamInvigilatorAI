@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Quick diagnostic: trace exactly why head turn isn't firing in visual pipeline."""
 import sys, pathlib, time, cv2, numpy as np
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "backend"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "backend"))
 
 from app.ai.detector.yolo import YOLODetector
 from app.ai.detector.manager import DetectionManager
@@ -13,7 +13,7 @@ from app.ai.tracker.head_pose import HeadPoseEstimator, classify_head_direction
 from app.ai.behavior.schemas import check_wrist_containment
 from app.ai.video.frame import Frame
 
-video_path = str(pathlib.Path(__file__).resolve().parent / "sample_clips" / "clip5.mp4")
+video_path = str(pathlib.Path(__file__).resolve().parents[1] / "sample_clips" / "clip5.mp4")
 cap = cv2.VideoCapture(video_path)
 cap.set(cv2.CAP_PROP_POS_FRAMES, 500)  # jump to middle where heads may turn
 ok, frame_img = cap.read()
