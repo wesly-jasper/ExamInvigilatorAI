@@ -1,210 +1,254 @@
-# 🎓 ExamInvigilatorAI
+# ExamInvigilationAI
 
-### 🤖 AI-Powered Real-Time Exam Invigilation & Malpractice Detection System
+AI-assisted exam invigilation: a FastAPI backend analyses classroom video
+(YOLO pose detection, multi-object tracking, head-pose / hand geometry, a
+timer-based rule engine) and records evidence clips for flagged behaviour; a
+React dashboard shows live sessions, violations and evidence for human review.
 
-ExamInvigilatorAI is a computer vision-based examination monitoring system that analyzes student behavior in video streams, detects potentially suspicious activities, and generates video evidence for review.
-
-The system integrates **YOLO-based object detection, multi-object tracking, pose estimation, behavior analysis, rule-based event detection, and a React-based monitoring dashboard**.
-
----
-
-## ✨ Key Features
-
-- 🎥 **Real-Time Video Processing** — Processes video frames using OpenCV.
-- 🧠 **AI-Based Detection** — Uses YOLO-based models for visual detection.
-- 🎯 **Multi-Object Tracking** — Tracks detected people across frames.
-- 🧍 **Pose & Orientation Analysis** — Analyzes head pose, body orientation, and movement.
-- 🚨 **Violation Detection** — Evaluates behavioral observations using configurable rules.
-- 📹 **Evidence Generation** — Produces MP4 evidence clips for registered events.
-- 🖥️ **Live Monitoring Dashboard** — Provides a web interface for monitoring sessions.
-- 📋 **Violation Review** — Allows users to inspect detected events.
-- 🗂️ **Historical Evidence** — Supports access to previously recorded evidence clips.
-- 💚 **Backend Health Monitoring** — Checks backend availability through API endpoints.
+> Flags are **suspicions for a human invigilator to review**, not proof of
+> malpractice. Accuracy depends on camera angle, lighting and resolution.
 
 ---
 
-## 🛠️ Technology Stack
-
-| 🔧 Component | 💻 Technologies |
-|---|---|
-| 🎨 Frontend | React, TypeScript, Vite |
-| ⚙️ Backend | Python, FastAPI, Uvicorn |
-| 👁️ Computer Vision | OpenCV, YOLO |
-| 🎯 Object Tracking | Kalman Filter, Hungarian Matching, Tracking Manager |
-| 🧍 Behavior Analysis | Head-Pose Estimation, Orientation Analysis, Behavior Fusion |
-| 🚨 Event Processing | Rule Engine, Violation Service, Temporal History |
-| 📹 Evidence Management | Video Buffering, Frame Selection, MP4 Generation |
-| 🗄️ Data Storage | SQLite and filesystem-based evidence storage |
-
----
-
-## 🏗️ System Architecture
-
-The application consists of three major layers.
-
-### 🎨 1. Frontend Layer
-
-The frontend provides the user interface for interacting with the examination monitoring system.
-
-**Main components:**
-
-- 📄 `DemoWorkspace.tsx` — Main monitoring interface.
-- 📄 `ExamInvigilationPage.tsx` — Examination monitoring page.
-- 📄 `SiteChrome.tsx` — Navigation and application layout.
-- 🔌 `lib/api.ts` — Communicates with backend API endpoints.
-- 🩺 `useBackendStatus.ts` — Monitors backend health.
-- 🎬 `useExamSamples.ts` — Retrieves sample videos.
-- 📝 `types/exam.ts` — Defines shared TypeScript data types.
-
-### ⚙️ 2. Backend API Layer
-
-The backend uses FastAPI to provide endpoints for live sessions, video processing, violations, evidence clips, and health monitoring.
-
-**Main modules:**
-
-- 🐍 `app/main.py` — Backend application entry point.
-- 🔴 `app/api/v1/live.py` — Live-session operations.
-- 🚨 `app/api/v1/violations.py` — Violation-related operations.
-- 📹 `app/api/v1/clips.py` — Evidence clip access.
-- 🎥 `app/api/v1/video.py` — Video-related operations.
-- 💚 `app/api/v1/health.py` — Backend health checks.
-
-### 🧠 3. AI Processing Pipeline
-
-The AI pipeline connects video capture, detection, tracking, behavior analysis, event evaluation, and evidence generation.
-
-**Processing stages:**
-
-1. 🎥 Capture video frames.
-2. 🧠 Detect objects using YOLO.
-3. 🎯 Track detected people across frames.
-4. 🆔 Maintain tracking information and student identities.
-5. 🧍 Estimate head pose and body orientation.
-6. 🔍 Analyze and combine behavioral observations.
-7. ⚖️ Evaluate behavior using the rule engine.
-8. 🚨 Register detected violation events.
-9. 📹 Select relevant frames and generate evidence clips.
-10. 🔄 Update live-session information for the frontend.
-
----
-
-## 🔄 How the System Works
+## Repository layout
 
 ```text
-🎥 Video Input
-      │
-      ▼
-🧠 YOLO Object Detection
-      │
-      ▼
-🎯 Multi-Object Tracking
-      │
-      ▼
-🧍 Pose & Behavior Analysis
-      │
-      ▼
-⚖️ Rule Engine Evaluation
-      │
-      ▼
-🚨 Violation Event Registration
-      │
-      ▼
-📹 Evidence Clip Generation
-      │
-      ▼
-🖥️ Live Dashboard & Review
+ExamInvigilationAI/
+├── backend/
+│   ├── app/
+│   │   ├── main.py              FastAPI app (routes under /api/v1)
+│   │   ├── api/v1/              health, live, clips, video, violations, live_overlay
+│   │   ├── ai/
+│   │   │   ├── video/           capture, frame, rolling buffer, engine
+│   │   │   ├── detector/        YOLO pose detector
+│   │   │   ├── tracker/         Kalman + Hungarian tracker, ReID, head pose
+│   │   │   └── behavior/        body/face/hands/orientation analysers + fusion
+│   │   ├── services/            rule_engine, violation_service, evidence_manager, temporal_history
+│   │   ├── config/settings.py   all settings (overridable via .env)
+│   │   ├── core/ middleware/ schemas/
+│   │   └── models/face_landmarker.task   MediaPipe face model (tracked)
+│   ├── requirements.txt         runtime dependencies
+│   └── requirements-dev.txt     runtime + pytest/httpx
+├── frontend/                    React + TypeScript + Vite (TanStack Start)
+│   └── src/
+│       ├── components/exam/     DemoWorkspace, ExamInvigilationPage, SiteChrome, ...
+│       ├── hooks/               use-backend-status.ts, use-exam-samples.ts
+│       ├── lib/api.ts           backend API client
+│       ├── routes/              file-based routes
+│       └── types/exam.ts
+├── calibration/desks.example.json   example desk polygon map
+├── models/                      YOLO weights (not tracked; see below)
+├── sample_clips/                input videos (not tracked)
+├── clips/                       generated evidence / demo output (not tracked)
+├── scripts/                     benchmarks and manual validation scripts
+├── tests/                       pytest suite
+├── detect_only.py, person_detection_tracking_demo.py, suspicious_track.py,
+│   visualize_invigilation.py    standalone demo / visualisation scripts
+├── .env.example
+└── requirements.txt             -> backend/requirements.txt
 ```
 
-### 📌 Workflow Explanation
-
-- **🎥 Video Input:** The backend captures frames from the selected video source.
-- **🧠 Detection:** The detection pipeline identifies relevant objects and people.
-- **🎯 Tracking:** The tracking system maintains identities across frames.
-- **🧍 Behavior Analysis:** Pose, orientation, and movement observations are combined.
-- **⚖️ Rule Evaluation:** The rule engine checks observations against configured conditions.
-- **🚨 Event Registration:** Potential violations are recorded by the violation service.
-- **📹 Evidence Generation:** Relevant frames are selected to create evidence clips.
-- **🖥️ Dashboard:** The frontend retrieves session status and violation information for review.
+Runtime data (`backend/data/` SQLite DB, `logs/`, `clips/`, `uploads/`) is
+created automatically and git-ignored.
 
 ---
 
-## 📁 Project Structure
+## Setup
 
-```text
-📦 ExamInvigilatorAI/
-│
-├── 📂 backend/
-│   ├── 📂 app/
-│   │   ├── 📂 api/
-│   │   │   └── 📂 v1/
-│   │   │       ├── 📄 live.py
-│   │   │       ├── 📄 violations.py
-│   │   │       ├── 📄 clips.py
-│   │   │       ├── 📄 video.py
-│   │   │       └── 📄 health.py
-│   │   │
-│   │   ├── 📂 behavior/
-│   │   ├── 📂 camera/
-│   │   ├── 📂 database/
-│   │   ├── 📂 detection/
-│   │   ├── 📂 tracking/
-│   │   └── 📄 main.py
-│   │
-│   ├── 📂 clips/
-│   ├── 📂 sample_clips/
-│   └── 📄 requirements.txt
-│
-├── 📂 frontend/
-│   ├── 📂 src/
-│   │   ├── 📂 components/
-│   │   ├── 📂 hooks/
-│   │   ├── 📂 lib/
-│   │   ├── 📂 pages/
-│   │   └── 📂 types/
-│   │
-│   ├── 📄 package.json
-│   └── 📄 vite.config.ts
-│
-├── 📂 calibration/
-├── 📄 .gitignore
-└── 📄 README.md
-```
+Requirements: Python 3.11, Node.js 22, optionally an NVIDIA GPU and `ffmpeg`.
 
-*Note: This is a representative structure. Some filenames and directories may differ from the current repository.*
+### 1. Python environment
 
----
-
-## ⚠️ Important Notes
-
-- 🧑‍⚖️ Detected events indicate potentially suspicious behavior and should be reviewed by a human before being treated as confirmed malpractice.
-- 🎯 Detection performance depends on video quality, lighting, camera placement, model accuracy, and configuration.
-- 📹 Evidence generation depends on the availability of relevant video frames and successful recording.
-- 🔐 Student video and behavioral data should be stored and handled securely.
-
----
-
-## ▶️ Commands to Run the Project
-
-### 🖥️ Terminal 1 — Backend
+PowerShell (Windows):
 
 ```powershell
-cd ExamInvigilatorAI
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+# CPU-only machines: install the small CPU build of PyTorch first
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install -r backend/requirements-dev.txt
+```
+
+bash (Linux/macOS/Git Bash):
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Git Bash on Windows: source .venv/Scripts/activate
+python -m pip install --upgrade pip
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # CPU only
+pip install -r backend/requirements-dev.txt
+```
+
+**PyTorch:** `ultralytics` pulls in PyTorch. Without the CPU-index step pip
+may download the multi-GB CUDA build. For a GPU, install the wheel matching
+your CUDA version instead (e.g. `--index-url https://download.pytorch.org/whl/cu121`).
+
+**OpenCV:** only `opencv-contrib-python` is listed (needed by MediaPipe).
+NumPy is pinned `<2` because `mediapipe==0.10.21` and the OpenCV 4.x wheels
+are built against NumPy 1.x.
+
+**ffmpeg:** evidence clips are re-encoded to H.264 so they play in every
+browser. The `imageio-ffmpeg` requirement ships an ffmpeg binary, so no
+system install is needed; an `ffmpeg` on `PATH` is used first if present.
+
+### 2. Model weights
+
+Place the pose model at `models/yolo26n-pose.pt` (git-ignored). The easiest
+way is to let Ultralytics download it by name:
+
+```bash
+mkdir -p models
+python -c "from ultralytics import YOLO; YOLO('yolo26n-pose.pt')"   # downloads to the CWD
+mv yolo26n-pose.pt models/         # PowerShell: Move-Item yolo26n-pose.pt models\
+```
+
+The MediaPipe face model `backend/app/models/face_landmarker.task` is tracked
+in the repository (and is re-downloaded automatically if missing).
+
+### 3. Sample clips
+
+Put input videos (`.mp4`) in `sample_clips/` at the repository root (e.g.
+`sample_clips/clip5.mp4`). They are listed by the dashboard; videos can also
+be uploaded from the UI (stored in `uploads/`).
+
+### 4. Configuration file
+
+```bash
+cp .env.example .env     # PowerShell: Copy-Item .env.example .env
+```
+
+`.env` is read from the directory the backend is **started in**. With
+`cd backend` (below) place it at `backend/.env`; when starting from the
+repository root with `--app-dir backend`, use the root `.env`. Relative paths in
+settings are resolved against the repository root either way.
+
+---
+
+## Running
+
+### Backend (terminal 1)
+
+```powershell
 cd backend
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+uvicorn app.main:app --reload --port 8000
 ```
 
-### 🌐 Terminal 2 — Frontend
+or from the repository root: `uvicorn app.main:app --app-dir backend --reload --port 8000`.
+API docs: <http://127.0.0.1:8000/docs>; health check: `GET /api/v1/health`.
+
+### Frontend (terminal 2)
 
 ```powershell
-cd ExamInvigilatorAI
 cd frontend
+npm install        # or: npm ci
 npm run dev
 ```
 
+Open <http://localhost:8080>. In development Vite proxies `/api` to
+`http://127.0.0.1:8000`. For production builds (`npm run build`) set
+`VITE_API_URL` to the backend origin, e.g.
+`VITE_API_URL=https://invigilation.example.edu npm run build`, and add the
+frontend origin to the backend's `CORS_ORIGINS` environment variable.
+
+### Tests
+
+From the repository root:
+
+```bash
+pytest
+```
+
+Tests that need model weights or sample videos are skipped when those files
+are absent (CI sets `INVIGILATION_TESTING=1`).
+
+### Demo scripts
+
+Standalone OpenCV demos (no backend needed), defaulting to
+`models/yolo26n-pose.pt` and `sample_clips/clip5.mp4`:
+
+```bash
+python detect_only.py                    # pose detection only
+python person_detection_tracking_demo.py # detection + ByteTrack
+python suspicious_track.py --video path/to/clip.mp4 --device cpu
+python visualize_invigilation.py --video sample_clips/clip5.mp4 --max-frames 300
+```
+
+`--model`, `--video` and `--device` (default: CUDA if available, else CPU)
+override the defaults. Press `S` for a screenshot, `Q`/`Esc` to quit.
+
 ---
 
-## 🚀 Project Goal
+## Configuration
 
-To build an intelligent examination monitoring system that combines computer vision, behavioral analysis, automated event detection, and evidence management to assist human invigilators in reviewing examination activity.
+All settings live in `backend/app/config/settings.py` and can be overridden in
+`.env`. The most relevant:
 
-**Developed with 🧠 AI | 👁️ Computer Vision | ⚙️ FastAPI | 🎨 React**
+| Setting | Default | Meaning |
+|---|---|---|
+| `YOLO_MODEL` | `models/yolo26n-pose.pt` | Pose weights path |
+| `DEVICE` | `cuda` | `cuda`, `cuda:N` or `cpu`; falls back to CPU if CUDA is unavailable |
+| `YOLO_IMAGE_SIZE` | `1536` | Inference resolution (higher = small/far students detected better, slower) |
+| `YOLO_CONFIDENCE` / `YOLO_IOU` | `0.20` / `0.65` | Detection confidence and NMS IoU |
+| `YOLO_HALF` | `true` | FP16 inference (CUDA only) |
+| `DATABASE_PATH` | `backend/data/invigilation.sqlite3` | SQLite store for violations and evidence |
+| `EVIDENCE_DIR` | `clips/evidence` | Evidence clip output directory |
+| `EVIDENCE_PRE_SECONDS` / `EVIDENCE_POST_SECONDS` | `5` / `5` | Video kept before/after an event |
+| `UPLOAD_DIR` / `MAX_UPLOAD_MB` | `uploads` / `2048` | Uploaded videos |
+| `MAX_CONCURRENT_SESSIONS` | `2` | Parallel live analysis sessions |
+| `LIVE_FRAME_STRIDE` | `3` | Analyse every Nth frame in live sessions (evidence clips keep every frame); use `1` on a fast GPU |
+| `PEEPING_RELATIVE_YAW` / `PEEPING_YAW_DEVIATION` | `true` / `30` | Peeping = head turned this many degrees away from the student's own baseline |
+| `HANDS_OFF_YELLOW` / `HANDS_OFF_RED` | `2.0` / `3.0` | Hands-off-desk warning / violation seconds |
+| `PEEPING_YELLOW` / `PEEPING_RED` | `2.0` / `3.0` | Peeping warning / violation seconds |
+| `ITEM_EXCHANGE_YELLOW` / `ITEM_EXCHANGE_RED` | `1.5` / `2.0` | Item-exchange warning / violation seconds |
+| `DESK_CALIBRATION_FILE` | unset | Optional desk polygon map (see below) |
+| `DEBUG` | `false` | Debug logging |
+
+`CORS_ORIGINS` (comma-separated) is read from the process environment.
+
+---
+
+## Violation rules
+
+| Rule | Trigger | Warning | Violation |
+|---|---|---|---|
+| `HANDS_OFF_DESK` | Wrists outside the student's desk/work area | 2 s | 3 s |
+| `PEEPING` | Head turned towards a neighbour | 2 s | 3 s |
+| `ITEM_EXCHANGE` | Wrists of neighbouring students close together (passing an object) | 1.5 s | 2 s |
+
+Each event follows a **warning → violation → ended** lifecycle: a condition
+held for the warning time raises a warning (YELLOW); if it persists to the
+violation time it becomes a violation (RED) and an evidence clip is recorded;
+when the condition clears the event is marked ended. There is **no phone /
+object-detection rule**.
+
+---
+
+## Desk calibration (optional)
+
+By default no desk map is loaded and hand containment is estimated from each
+student's bounding box. For a fixed camera you can supply desk polygons:
+
+1. Copy `calibration/desks.example.json` to e.g. `calibration/desks.json` and
+   edit the polygons. Format: a list of
+   `{"desk_id": <int>, "points": [[x, y], ...]}` in pixel coordinates of a
+   `DESK_CALIBRATION_WIDTH` x `DESK_CALIBRATION_HEIGHT` (default 640x480)
+   reference frame; they are scaled to the video resolution at runtime.
+2. Set `DESK_CALIBRATION_FILE=calibration/desks.json` in `.env`.
+
+The example file contains four placeholder 200x150 boxes and does not match
+any real classroom.
+
+---
+
+## Known limitations
+
+- **No authentication or authorisation**: anyone who can reach the API can view
+  evidence and start sessions. Run it on a trusted network only.
+- Head direction is estimated from pose keypoints / face landmarks, not true
+  gaze tracking.
+- Performance and accuracy depend heavily on GPU, `YOLO_IMAGE_SIZE`, camera
+  placement and occlusion; crowded or low-resolution footage produces missed
+  and false detections.
+- Student video is sensitive personal data; store and share evidence
+  accordingly.

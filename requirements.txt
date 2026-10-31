@@ -1,14 +1,2 @@
-fastapi
-python-multipart
-uvicorn[standard]
-python-dotenv
-pydantic
-pydantic-settings
-loguru
-opencv-python
-opencv-contrib-python
-numpy
-ultralytics
-filterpy
-scipy
-mediapipe==0.10.21
+# Dependencies live in backend/. Use backend/requirements-dev.txt for tests.
+-r backend/requirements.txt

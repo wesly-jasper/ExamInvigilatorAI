@@ -30,6 +30,15 @@ def create_test_state(student_id: int, frame_id: int, timestamp: float, track_bb
     )
 
 
+@pytest.fixture
+def absolute_yaw(monkeypatch):
+    """These tests drive PEEPING from head_direction labels (no yaw samples), i.e.
+    absolute direction classification. Peeping is judged relative to a per-student
+    yaw baseline by default (settings.PEEPING_RELATIVE_YAW), so switch that off
+    before constructing the engine."""
+    monkeypatch.setattr(settings, "PEEPING_RELATIVE_YAW", False)
+
+
 def test_head_pose_classification():
     """Verify yaw threshold direction mapping to CENTER, LEFT, RIGHT, UNKNOWN."""
     assert HeadPoseEstimator.classify_direction(-25.0) == "LEFT"
@@ -62,80 +71,82 @@ def test_wrist_containment_classification():
     assert check_wrist_containment(None, bbox) == "UNKNOWN"
 
 
-def test_head_turn_temporal_persistence_and_violation():
-    """Verify HEAD_TURN_LEFT triggers (YELLOW candidate) after exactly 3.0s continuous duration."""
-    rule_engine = RuleEngine({"head_turn_duration_seconds": 3.0})
+def test_head_turn_temporal_persistence_and_violation(absolute_yaw):
+    """PEEPING (head LEFT) lifecycle on ONE event: candidate at YELLOW -> active at RED -> ended."""
+    # Legacy key head_turn_duration_seconds aliases the PEEPING YELLOW threshold.
+    rule_engine = RuleEngine({"head_turn_duration_seconds": 3.0, "peeping_red": 6.0})
+    assert rule_engine.config["peeping_yellow"] == 3.0 and rule_engine.config["peeping_red"] == 6.0
     student_id = 1
     bbox = [100.0, 100.0, 300.0, 400.0]
-    
-    # Frame 1: t=0.0s - Head turned LEFT
-    state_0 = create_test_state(
-        student_id=student_id, frame_id=1, timestamp=0.0,
-        track_bbox=bbox, head_direction="LEFT", left_wrist_status="INSIDE", right_wrist_status="INSIDE"
-    )
-    events = rule_engine.evaluate(state_0, timestamp=0.0, frame_id=1)
-    assert len(events) == 0, "No violation should be returned at t=0.0s (duration = 0s)"
 
-    # Frame 2: t=2.0s - Head still LEFT (duration = 2.0s < 3.0s)
-    state_2 = create_test_state(
-        student_id=student_id, frame_id=50, timestamp=2.0,
-        track_bbox=bbox, head_direction="LEFT", left_wrist_status="INSIDE", right_wrist_status="INSIDE"
-    )
-    events = rule_engine.evaluate(state_2, timestamp=2.0, frame_id=50)
-    assert len(events) == 0, "No violation should be returned at t=2.0s (duration < 3.0s)"
+    def step(fid, t, direction):
+        state = create_test_state(
+            student_id=student_id, frame_id=fid, timestamp=t,
+            track_bbox=bbox, head_direction=direction, left_wrist_status="INSIDE", right_wrist_status="INSIDE"
+        )
+        return rule_engine.evaluate(state, timestamp=t, frame_id=fid)
 
-    # Frame 3: t=3.0s - Head still LEFT (duration = 3.0s >= 3.0s -> VIOLATION!)
-    state_3 = create_test_state(
-        student_id=student_id, frame_id=75, timestamp=3.0,
-        track_bbox=bbox, head_direction="LEFT", left_wrist_status="INSIDE", right_wrist_status="INSIDE"
-    )
-    events = rule_engine.evaluate(state_3, timestamp=3.0, frame_id=75)
-    assert len(events) >= 1, "Violation HEAD_TURN_LEFT should trigger at t=3.0s"
-    ev = next(e for e in events if e.rule_id == "HEAD_TURN_LEFT")
+    assert step(1, 0.0, "LEFT") == [], "No event at t=0.0s (duration = 0s)"
+    assert step(50, 2.0, "LEFT") == [], "No event at t=2.0s (duration < 3.0s YELLOW)"
+
+    # t=3.0s: YELLOW -> candidate (warning), severity medium
+    events = step(75, 3.0, "LEFT")
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.rule_id == ev.event_type == "PEEPING"
     assert ev.student_id == student_id
-    # YELLOW is a warning candidate; only RED (2x duration) becomes an ACTIVE violation
     assert ev.status == EventStatus.CANDIDATE
     assert ev.severity.value == "medium"
+    assert ev.evidence["direction"] == "LEFT"
+    assert ev.event_start == 0.0 and ev.start_frame == 1
+    assert rule_engine.get_active_events() == []
 
-    # Frame 4: t=6.0s - Head still LEFT (duration = 6.0s = 2x threshold -> RED / ACTIVE)
-    state_4 = create_test_state(
-        student_id=student_id, frame_id=150, timestamp=6.0,
-        track_bbox=bbox, head_direction="LEFT", left_wrist_status="INSIDE", right_wrist_status="INSIDE"
-    )
-    events = rule_engine.evaluate(state_4, timestamp=6.0, frame_id=150)
-    ev = next(e for e in events if e.rule_id == "HEAD_TURN_LEFT")
+    # In between: nothing new is emitted
+    assert step(100, 4.0, "LEFT") == []
+
+    # t=6.0s: RED -> the SAME event upgraded to active, severity high
+    events = step(150, 6.0, "LEFT")
+    assert len(events) == 1
+    assert events[0] is ev
     assert ev.status == EventStatus.ACTIVE
     assert ev.severity.value == "high"
+    assert rule_engine.get_active_events() == [ev]
 
-    # Frame 5: t=7.0s - Head returns to CENTER (Interruption -> ENDED status)
-    state_5 = create_test_state(
-        student_id=student_id, frame_id=175, timestamp=7.0,
-        track_bbox=bbox, head_direction="CENTER", left_wrist_status="INSIDE", right_wrist_status="INSIDE"
-    )
-    events = rule_engine.evaluate(state_5, timestamp=7.0, frame_id=175)
-    ended_evs = [e for e in events if e.rule_id == "HEAD_TURN_LEFT" and e.status == EventStatus.ENDED]
-    assert len(ended_evs) == 1, "Violation event should transition to ENDED when head returns to CENTER"
+    # t=7.0s: back to CENTER -> same event ended
+    events = step(175, 7.0, "CENTER")
+    assert len(events) == 1 and events[0] is ev
+    assert ev.status == EventStatus.ENDED
+    assert ev.event_end == 7.0 and abs(ev.duration - 7.0) < 1e-9
+    assert rule_engine.get_active_events() == []
+    # Every emitted event uses the canonical rule ids only (no HEAD_TURN_* aliases)
+    assert all(e.rule_id in ("HANDS_OFF_DESK", "PEEPING", "ITEM_EXCHANGE") for e in rule_engine.get_history())
 
 
-def test_head_turn_interruption_resets_timer():
-    """Interruption before 3.0s threshold resets candidate timer."""
+def test_head_turn_interruption_resets_timer(absolute_yaw):
+    """Interruption before the YELLOW threshold resets the peeping timer."""
     rule_engine = RuleEngine()
     student_id = 2
     bbox = [100.0, 100.0, 300.0, 400.0]
+    collected = []
 
-    # t=0.0s to t=2.0s (2.0s LEFT)
-    rule_engine.evaluate(create_test_state(student_id=student_id, frame_id=1, timestamp=0.0, track_bbox=bbox, head_direction="LEFT"), timestamp=0.0, frame_id=1)
-    rule_engine.evaluate(create_test_state(student_id=student_id, frame_id=50, timestamp=2.0, track_bbox=bbox, head_direction="LEFT"), timestamp=2.0, frame_id=50)
+    def step(fid, t, direction):
+        collected.extend(rule_engine.evaluate(
+            create_test_state(student_id=student_id, frame_id=fid, timestamp=t, track_bbox=bbox, head_direction=direction),
+            timestamp=t, frame_id=fid))
 
-    # t=2.5s: Interruption to CENTER
-    rule_engine.evaluate(create_test_state(student_id=student_id, frame_id=62, timestamp=2.5, track_bbox=bbox, head_direction="CENTER"), timestamp=2.5, frame_id=62)
-
-    # t=3.0s to t=5.0s (2.0s LEFT after reset)
-    rule_engine.evaluate(create_test_state(student_id=student_id, frame_id=75, timestamp=3.0, track_bbox=bbox, head_direction="LEFT"), timestamp=3.0, frame_id=75)
-    events = rule_engine.evaluate(create_test_state(student_id=student_id, frame_id=125, timestamp=5.0, track_bbox=bbox, head_direction="LEFT"), timestamp=5.0, frame_id=125)
-
-    assert not any(e.rule_id == "HEAD_TURN_LEFT" and e.status in (EventStatus.CONFIRMED, EventStatus.ACTIVE) for e in events), \
-        "Timer should have reset at t=2.5s; 2.0s elapsed since t=3.0s is insufficient for 3.0s violation"
+    # t=0.0s to t=1.5s LEFT (< 2.0s YELLOW)
+    step(1, 0.0, "LEFT")
+    step(37, 1.5, "LEFT")
+    # t=1.8s: interruption to CENTER
+    step(45, 1.8, "CENTER")
+    # t=2.0s to t=3.9s LEFT again (1.9s after reset)
+    step(50, 2.0, "LEFT")
+    step(97, 3.9, "LEFT")
+    assert collected == [], "Timer should have reset at t=1.8s; 1.9s since t=2.0s is below YELLOW"
+    # Control: without the interruption the same span would have produced a candidate
+    step(100, 4.0, "LEFT")
+    assert len(collected) == 1 and collected[0].status == EventStatus.CANDIDATE
+    assert collected[0].event_start == 2.0
 
 
 def test_wrist_outside_temporal_persistence_and_violation():
@@ -166,9 +177,21 @@ def test_wrist_outside_temporal_persistence_and_violation():
         track_bbox=bbox, head_direction="CENTER", left_wrist_status="OUTSIDE", right_wrist_status="INSIDE"
     )
     events = rule_engine.evaluate(state_2, timestamp=2.0, frame_id=50)
-    assert len(events) >= 1
-    ev = next(e for e in events if e.rule_id == "WRIST_OUTSIDE_REGION")
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.rule_id == ev.event_type == "HANDS_OFF_DESK"
     assert ev.student_id == student_id
+    assert ev.status == EventStatus.CANDIDATE
+    assert ev.severity.value == "medium"
+
+    # Frame 4: t=3.0s - RED: same event becomes active; HANDS_OFF_DESK stays medium
+    state_3 = create_test_state(
+        student_id=student_id, frame_id=75, timestamp=3.0,
+        track_bbox=bbox, head_direction="CENTER", left_wrist_status="OUTSIDE", right_wrist_status="INSIDE"
+    )
+    events = rule_engine.evaluate(state_3, timestamp=3.0, frame_id=75)
+    assert len(events) == 1 and events[0] is ev
+    assert ev.status == EventStatus.ACTIVE
     assert ev.severity.value == "medium"
 
 
@@ -186,7 +209,8 @@ def test_independent_wrist_tracking_and_low_confidence():
             track_bbox=bbox, head_direction="CENTER", left_wrist_status="UNKNOWN", right_wrist_status="UNKNOWN"
         )
         events = rule_engine.evaluate(state, timestamp=t, frame_id=t_step * 25)
-        assert not any(e.rule_id == "WRIST_OUTSIDE_REGION" for e in events), "UNKNOWN wrist status must never trigger violation"
+        assert events == [], "UNKNOWN wrist status must never trigger violation"
+    assert rule_engine.get_student_result(student_id).hands_off_desk.level.value == "GREEN"
 
 
 if __name__ == "__main__":

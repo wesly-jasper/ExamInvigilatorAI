@@ -3,7 +3,7 @@ Violation API schemas - Phase 8
 Pydantic models for violation/event API.
 """
 from typing import Optional, Any, Dict, List
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ViolationResponse(BaseModel):
@@ -25,9 +25,9 @@ class ViolationResponse(BaseModel):
     evidence_available: bool = False
     evidence_video_url: Optional[str] = None
     evidence_metadata_url: Optional[str] = None
+    timestamp: Optional[float] = None
 
-    class Config:
-        json_encoders = {}
+    model_config = ConfigDict(extra="ignore")
 
 
 class ViolationListResponse(BaseModel):
@@ -45,7 +45,8 @@ class EvidenceResponse(BaseModel):
     metadata_exists: bool
     video_url: Optional[str] = None
     metadata_url: Optional[str] = None
-    video_path: Optional[str] = None  # internal, not exposed to frontend ideally but useful
+    # Path relative to the evidence root (never an absolute server path).
+    video_path: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None  # optional embedded
 
 
@@ -58,74 +59,58 @@ class ViolationSummaryResponse(BaseModel):
     violations_by_session: Dict[str, int] = Field(default_factory=dict)
 
 
+def _enum_str(value) -> Optional[str]:
+    if value is None:
+        return None
+    return value.value if hasattr(value, "value") else str(value)
+
+
 def malpractice_to_violation(event, session_id: Optional[str], evidence_info: Optional[dict] = None) -> ViolationResponse:
     """Convert MalpracticeEvent to ViolationResponse."""
-    from app.services.evidence_manager import _get_event_interval
-    # Extract times
-    try:
-        start_time, end_time = _get_event_interval(event)
-    except:
-        start_time = getattr(event, "timestamp", None)
-        end_time = start_time
-        try:
-            start_time = float(start_time) if start_time else None
-            end_time = float(end_time) if end_time else None
-        except:
-            start_time = end_time = None
+    from app.services.rule_engine import get_event_interval
+
+    start_time, end_time = get_event_interval(event)
     duration = getattr(event, "duration", None)
-    try:
-        duration = float(duration) if duration is not None else (end_time - start_time if start_time and end_time else None)
-    except:
-        duration = None
+    if duration is not None:
+        duration = float(duration)
+    elif start_time is not None and end_time is not None:
+        duration = end_time - start_time
 
-    # Status/severity
-    status = getattr(event, "status", None)
-    try:
-        status = status.value if hasattr(status, "value") else str(status) if status else None
-    except:
-        status = str(status) if status else None
-    severity = getattr(event, "severity", None)
-    try:
-        severity = severity.value if hasattr(severity, "value") else str(severity) if severity else None
-    except:
-        severity = str(severity) if severity else None
-
+    evidence = getattr(event, "evidence", None)
     reason = getattr(event, "reason", None)
-    if reason is None and hasattr(event, "evidence") and isinstance(event.evidence, dict):
-        reason = event.evidence.get("reason")
+    if reason is None and isinstance(evidence, dict):
+        reason = evidence.get("reason")
+    supporting = evidence if evidence is not None else getattr(event, "supporting_features", None)
 
-    supporting = getattr(event, "evidence", None)
-    if supporting is None:
-        supporting = getattr(event, "supporting_features", None)
-
-    # Evidence URLs
     evidence_available = False
     video_url = None
     meta_url = None
     if evidence_info:
-        evidence_available = evidence_info.get("available", False)
+        evidence_available = bool(evidence_info.get("available", False))
         if evidence_info.get("video_exists"):
             video_url = f"/api/v1/violations/{event.event_id}/evidence/video"
         if evidence_info.get("metadata_exists"):
             meta_url = f"/api/v1/violations/{event.event_id}/metadata"
 
+    timestamp = getattr(event, "timestamp", None)
     return ViolationResponse(
         event_id=str(getattr(event, "event_id")),
         student_id=getattr(event, "student_id", None),
         rule_id=getattr(event, "rule_id", None),
         event_type=getattr(event, "event_type", None),
-        status=status,
-        severity=severity,
+        status=_enum_str(getattr(event, "status", None)),
+        severity=_enum_str(getattr(event, "severity", None)),
         start_time=start_time,
         end_time=end_time,
         duration=duration,
         confidence=getattr(event, "confidence", None),
         reason=reason,
-        supporting_features=supporting,
+        supporting_features=supporting if isinstance(supporting, dict) else None,
         session_id=session_id,
         frame_start=getattr(event, "start_frame", None),
         frame_end=getattr(event, "end_frame", None),
         evidence_available=evidence_available,
         evidence_video_url=video_url,
         evidence_metadata_url=meta_url,
+        timestamp=float(timestamp) if timestamp is not None else None,
     )

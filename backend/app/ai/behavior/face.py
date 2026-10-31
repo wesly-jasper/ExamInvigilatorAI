@@ -3,7 +3,8 @@ Face perception - Phase 5 Foundation
 Uses existing MediaPipe Face Landmarker infrastructure where safe.
 Returns structured FaceObservation, never fabricates model confidence.
 """
-from typing import Optional
+import logging
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -12,12 +13,29 @@ from app.ai.behavior.schemas import FaceObservation
 from app.ai.detector.models import BoundingBox
 from app.ai.tracker.roi import ROI
 
+logger = logging.getLogger(__name__)
+
+_APP_DIR = Path(__file__).resolve().parents[2]      # backend/app
+_BACKEND_DIR = _APP_DIR.parent                        # backend
+_PROJECT_ROOT = _BACKEND_DIR.parent
+_MODEL_NAME = "face_landmarker.task"
+# First entry is also the download target (historical location of the model).
+_MODEL_CANDIDATES = [
+    _APP_DIR / "models" / _MODEL_NAME,
+    _BACKEND_DIR / "models" / _MODEL_NAME,
+    _PROJECT_ROOT / "models" / _MODEL_NAME,
+]
+_FACE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+)
+_MAX_INPUT_SIDE = 256
+
 
 class FaceAnalyzer:
     """
     Face detection/landmark observation per student.
 
-    Uses MediaPipe Face Landmarker 468 landmarks if available.
+    Uses MediaPipe Face Landmarker (478 = 468 mesh + 10 iris landmarks) if available.
     Distinguishes model confidence vs geometric quality.
     """
 
@@ -28,44 +46,58 @@ class FaceAnalyzer:
         self._load_model()
 
     def _load_model(self):
-        """Reuse existing MediaPipe infrastructure from head_pose.py if available."""
+        """Load the MediaPipe Face Landmarker task model (auto-downloaded if missing)."""
         try:
-            # Try to reuse HeadPoseEstimator's MediaPipe loading pattern
-            from app.ai.tracker.head_pose import HeadPoseEstimator
-
-            # Create a temporary estimator to check if MediaPipe is available
-            # But don't keep it - we need face-specific logic
-            # Instead, try to load MediaPipe directly as head_pose does
-            import mediapipe as mp
+            import mediapipe as mp  # noqa: F401
             from mediapipe.tasks import python
             from mediapipe.tasks.python import vision
-            import pathlib, urllib.request
-
-            model_path = pathlib.Path(__file__).resolve().parents[2] / "models" / "face_landmarker.task"
-            if not model_path.exists():
-                # Download if not exists - same URL as head_pose.py
-                url = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
-                try:
-                    urllib.request.urlretrieve(url, str(model_path))
-                except Exception:
-                    pass
-
-            if model_path.exists():
-                base_options = python.BaseOptions(model_asset_path=str(model_path))
-                options = vision.FaceLandmarkerOptions(
-                    base_options=base_options, running_mode=vision.RunningMode.IMAGE, num_faces=1
-                )
-                self.model = vision.FaceLandmarker.create_from_options(options)
-                self.model_name = "mediapipe_face_landmarker_468"
-                return
         except Exception as e:
-            # MediaPipe not available or failed
+            logger.warning("FaceAnalyzer: mediapipe unavailable (%s); face analysis disabled", e)
+            self.model = None
+            self.model_name = f"unavailable: {e}"
+            return
+
+        model_path = next((p for p in _MODEL_CANDIDATES if p.exists()), None)
+        if model_path is None:
+            model_path = _MODEL_CANDIDATES[0]
+            logger.warning(
+                "FaceAnalyzer: %s not found; downloading Face Landmarker model from %s (runtime download)",
+                model_path, _FACE_LANDMARKER_URL,
+            )
+            try:
+                import urllib.request
+                model_path.parent.mkdir(parents=True, exist_ok=True)
+                urllib.request.urlretrieve(_FACE_LANDMARKER_URL, str(model_path))
+                logger.info("FaceAnalyzer: downloaded Face Landmarker model to %s", model_path)
+            except Exception as e:
+                logger.error("FaceAnalyzer: model download failed (%s); face analysis disabled", e)
+                self.model = None
+                self.model_name = f"unavailable: download failed: {e}"
+                return
+
+        try:
+            base_options = python.BaseOptions(model_asset_path=str(model_path))
+            options = vision.FaceLandmarkerOptions(
+                base_options=base_options, running_mode=vision.RunningMode.IMAGE, num_faces=1
+            )
+            self.model = vision.FaceLandmarker.create_from_options(options)
+            self.model_name = "mediapipe_face_landmarker_478"
+        except Exception as e:
+            logger.error("FaceAnalyzer: failed to create Face Landmarker from %s (%s)", model_path, e)
             self.model = None
             self.model_name = f"unavailable: {e}"
 
-        # Fallback: no model
-        self.model = None
-        self.model_name = "unavailable (no MediaPipe)"
+    @staticmethod
+    def _pad_to_square(crop: np.ndarray) -> tuple[np.ndarray, int, int, int]:
+        """Pad crop (black) to a square so landmarks are not distorted. Returns (img, side, pad_x, pad_y)."""
+        h, w = crop.shape[:2]
+        side = max(h, w)
+        pad_x = (side - w) // 2
+        pad_y = (side - h) // 2
+        square = cv2.copyMakeBorder(
+            crop, pad_y, side - h - pad_y, pad_x, side - w - pad_x, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+        )
+        return square, side, pad_x, pad_y
 
     def analyze(
         self,
@@ -91,9 +123,6 @@ class FaceAnalyzer:
             obs.detected = False
             obs.quality = 0.0
             return obs
-
-        # Crop using ROI
-        from app.ai.tracker.roi import ROIManager
 
         # Use ROI bbox directly (already clipped)
         bbox = roi.bbox
@@ -126,9 +155,11 @@ class FaceAnalyzer:
                 obs.bbox = bbox
                 return obs
 
-            # MediaPipe expects RGB 128x128
-            crop_resized = cv2.resize(crop, (128, 128))
-            crop_rgb = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2RGB)
+            # Pad to square (preserves aspect ratio -> undistorted landmarks); downscale only if large.
+            square, side, pad_x, pad_y = self._pad_to_square(crop)
+            if side > _MAX_INPUT_SIDE:
+                square = cv2.resize(square, (_MAX_INPUT_SIDE, _MAX_INPUT_SIDE), interpolation=cv2.INTER_AREA)
+            crop_rgb = np.ascontiguousarray(cv2.cvtColor(square, cv2.COLOR_BGR2RGB))
 
             import mediapipe as mp
 
@@ -147,9 +178,11 @@ class FaceAnalyzer:
             obs.detected = True
             obs.bbox = bbox
             obs.landmarks_available = True
-            # Convert landmarks to list of (x,y) normalized
+            # Landmarks are normalized to the padded square; map back to crop-normalized (x, y).
             landmarks = result.face_landmarks[0]
-            obs.landmarks = [(lm.x, lm.y) for lm in landmarks]
+            obs.landmarks = [
+                ((lm.x * side - pad_x) / crop_w, (lm.y * side - pad_y) / crop_h) for lm in landmarks
+            ]
             obs.landmark_count = len(landmarks)
             # MediaPipe Face Landmarker does NOT expose a single confidence for face
             # So we keep confidence as None and use quality as geometric
@@ -160,13 +193,14 @@ class FaceAnalyzer:
             # Normalize to 0-1 based on 40x40 min and 200x200 good
             quality = min(1.0, max(0.1, (face_area - 1600) / (40000 - 1600)))
             obs.quality = float(quality)
-            # Landmark count should be 468
-            if obs.landmark_count != 468:
+            # Face Landmarker returns 478 (468 mesh + 10 iris); 468 is also a full mesh.
+            if obs.landmark_count not in (468, 478):
                 obs.quality = min(obs.quality, 0.5)
 
             return obs
 
         except Exception as e:
+            logger.warning("FaceAnalyzer: landmark detection failed for frame %s: %s", frame_id, e)
             obs.detected = False
             obs.bbox = bbox
             obs.quality = 0.0

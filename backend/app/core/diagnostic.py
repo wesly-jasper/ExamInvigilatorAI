@@ -6,6 +6,8 @@ When enabled and frame in [START, END], writes detailed trace to tracking_diagno
 from pathlib import Path
 from typing import Optional
 
+from loguru import logger
+
 from app.config.settings import settings
 
 
@@ -30,8 +32,8 @@ def _log_path() -> Path:
             # If candidate's parent exists, use it
             candidate.parent.mkdir(parents=True, exist_ok=True)
             return candidate
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"Diagnostic log dir unavailable under project root: {exc}")
         # Fallback: relative to cwd
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
@@ -47,8 +49,9 @@ def diagnostic_log(frame_id: int, text: str):
         path = _log_path()
         with open(path, "a", encoding="utf-8") as f:
             f.write(text + "\n")
-    except Exception:
-        pass  # Never crash production on log failure
+    except Exception as exc:
+        # Never crash production on log failure.
+        logger.debug(f"Diagnostic log write failed: {exc}")
 
 
 def diagnostic_log_block(frame_id: int, lines: list[str]):
@@ -66,5 +69,5 @@ def clear_diagnostic_log():
         path = _log_path()
         if path.exists():
             path.write_text("", encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(f"Could not clear diagnostic log: {exc}")

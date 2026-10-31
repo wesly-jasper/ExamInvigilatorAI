@@ -3,6 +3,8 @@ import threading
 import time
 from typing import Optional
 
+from loguru import logger
+
 from app.ai.video.base import VideoSource
 from app.ai.video.frame import Frame
 
@@ -28,6 +30,8 @@ class VideoEngine:
         queue_size: int = 30,
         evidence_buffer=None,
         preserve_all_frames: bool = False,
+        max_read_retries: int = 5,
+        retry_delay_seconds: float = 0.5,
     ):
         self.source = source
         self.source_id = source_id
@@ -50,6 +54,11 @@ class VideoEngine:
         self.native_fps = 30.0
         self.is_video_file = False
         self.timestamp_origin = None
+
+        # Live sources: reconnect attempts after a failed read.
+        self.max_read_retries = int(max_read_retries)
+        self.retry_delay_seconds = float(retry_delay_seconds)
+        self._source_lock = threading.Lock()
 
     def start(self) -> bool:
         """Open the source and start the capture thread."""
@@ -109,11 +118,20 @@ class VideoEngine:
         while self.running:
             loop_start = time.perf_counter()
 
-            success, image = self.source.read()
+            with self._source_lock:
+                success, image = self.source.read()
 
             if not success:
-                self.running = False
-                break
+                if self.is_video_file or not self._reconnect():
+                    self.running = False
+                    # End of stream: wake evidence writers waiting for frames.
+                    if self.evidence_buffer is not None:
+                        try:
+                            self.evidence_buffer.mark_complete()
+                        except Exception as exc:
+                            logger.warning(f"Evidence buffer completion failed: {exc}")
+                    break
+                continue
 
             self.frame_id += 1
 
@@ -158,9 +176,9 @@ class VideoEngine:
             if self.evidence_buffer is not None:
                 try:
                     self.evidence_buffer.add(frame)
-                except Exception:
+                except Exception as exc:
                     # Buffer failures must not crash video capture.
-                    pass
+                    logger.warning(f"Evidence buffer add failed for frame {self.frame_id}: {exc}")
 
             if self.preserve_all_frames:
                 # Preserve every frame for prerecorded-video analysis.
@@ -194,6 +212,30 @@ class VideoEngine:
                 if sleep_needed > 0:
                     time.sleep(sleep_needed)
 
+    def _reconnect(self) -> bool:
+        """Retry a failed live source a few times before giving up."""
+        for attempt in range(1, self.max_read_retries + 1):
+            if not self.running:
+                return False
+            time.sleep(self.retry_delay_seconds)
+            with self._source_lock:
+                if not self.running:
+                    return False
+                try:
+                    if self.source.is_opened():
+                        ok, image = self.source.read()
+                        if ok and image is not None:
+                            # Drop this probe frame; the loop reads the next one.
+                            return True
+                    self.source.release()
+                    if self.source.open():
+                        logger.info(f"Video source {self.source_id} reconnected (attempt {attempt})")
+                        return True
+                except Exception as exc:
+                    logger.warning(f"Reconnect attempt {attempt} for {self.source_id} failed: {exc}")
+        logger.warning(f"Video source {self.source_id} lost after {self.max_read_retries} retries")
+        return False
+
     def read(self) -> Optional[Frame]:
         """Return the next queued frame, or None when the queue is empty."""
 
@@ -222,18 +264,30 @@ class VideoEngine:
         return self.frame_queue.qsize()
 
     def stop(self):
-        """Stop capture, wait for the thread, and release the source."""
+        """Stop capture, release the source and close the evidence buffer."""
 
         self.running = False
 
         if self.thread is not None:
             self.thread.join(timeout=5.0)
-
-            # Do not release the source while its capture thread is still
-            # reading from it.
             if self.thread.is_alive():
-                return
+                logger.warning(f"Capture thread {self.source_id} did not stop within 5s; releasing source anyway")
+            else:
+                self.thread = None
 
-            self.thread = None
+        # Always release, even if the capture thread is stuck in read();
+        # the lock prevents releasing mid-read when the thread is healthy.
+        acquired = self._source_lock.acquire(timeout=2.0)
+        try:
+            self.source.release()
+        except Exception as exc:
+            logger.warning(f"Releasing video source {self.source_id} failed: {exc}")
+        finally:
+            if acquired:
+                self._source_lock.release()
 
-        self.source.release()
+        if self.evidence_buffer is not None:
+            try:
+                self.evidence_buffer.mark_complete()
+            except Exception as exc:
+                logger.warning(f"Evidence buffer completion failed: {exc}")

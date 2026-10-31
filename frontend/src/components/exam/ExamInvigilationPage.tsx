@@ -5,5 +5,16 @@ import { useCinematicMotion } from "./useCinematicMotion";
 
 export function ExamInvigilationPage() {
   useCinematicMotion();
-  return <main className="overflow-clip bg-background text-foreground"><Navbar/><Hero/><DetectionShowcase/><HowItWorks/><DemoWorkspace/><Technology/><UseCases/><ImpactAndCta/></main>;
+  return (
+    <main className="overflow-clip bg-background text-foreground">
+      <Navbar />
+      <Hero />
+      <DetectionShowcase />
+      <HowItWorks />
+      <DemoWorkspace />
+      <Technology />
+      <UseCases />
+      <ImpactAndCta />
+    </main>
+  );
 }

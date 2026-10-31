@@ -1,21 +1,29 @@
+import logging
 import time
+from pathlib import Path
 from typing import Optional
 
 import cv2
 import numpy as np
 import torch
 import torch.nn as nn
-import torchvision.models as models
 import torchvision.transforms as T
 
 from app.ai.detector.models import BoundingBox
+
+logger = logging.getLogger(__name__)
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[3]   # backend/
+_PROJECT_ROOT = _BACKEND_ROOT.parent
+_DEFAULT_OSNET_FILE = "osnet_x0_25_msmt17.pt"
 
 
 class LightweightReIDExtractor:
     """
     Event-triggered lightweight appearance embedding extractor.
     Shares GPU with YOLO (device configurable), <10ms per single-bbox call.
-    Uses OSNet x0.25 (msmt17 weights 3M downloaded) on cuda / histogram on cpu.
+    OSNet x0_25 (msmt17 weights, settings.REID_WEIGHTS) on CUDA when real weights load;
+    32-bin-per-channel colour histogram otherwise (CPU default).
     """
 
     def __init__(
@@ -37,67 +45,96 @@ class LightweightReIDExtractor:
         ])
         self._warmup()
 
-    def _load_model(self):
-        # CPU budget: histogram 0.13ms vs OSNet 29ms CPU (measured) -> histogram for CPU to stay <10ms per frame
-        # GPU budget: OSNet 4ms fits, so use OSNet when cuda available
-        if str(self.device) == "cpu":
-            self.model = None
-            self.model_name = "histogram (CPU <10ms budget, OSNet-tiny on GPU would be ~4ms)"
-            print(f"[ReID] CPU mode: using histogram {self.dim}d on {self.device} (0.13ms, OSNet-tiny on GPU would be ~4ms)")
-            return
-
-        import pathlib
-        local_path = pathlib.Path(__file__).resolve().parents[3] / "models" / "osnet_x0_25_msmt17.pt"
-        alt_path = pathlib.Path(r"C:\Users\WESLYJ~1\AppData\Local\Temp\opencode\osnet_x0_25_msmt17.pt")
-        osnet_path = None
-        if local_path.exists():
-            osnet_path = local_path
-        elif alt_path.exists():
-            osnet_path = alt_path
-
-        if osnet_path is not None:
-            try:
-                from torchreid.reid.models.osnet import osnet_x0_25
-                self.model = osnet_x0_25(pretrained=False, num_classes=1041)
-                ckpt = torch.load(str(osnet_path), map_location=self.device)
-                state = ckpt.get("state_dict", ckpt)
-                filtered = {k.replace("module.", ""): v for k, v in state.items() if "classifier" not in k}
-                self.model.load_state_dict(filtered, strict=False)
-                self.model.eval().to(self.device)
-                self.model_name = "osnet_x0_25 (torchreid, msmt17)"
-                print(f"[ReID] Loaded OSNet x0_25 from {osnet_path} on {self.device}")
-                return
-            except Exception as e:
-                print(f"[ReID] OSNet local load failed ({e}), trying fallback")
-            self.model = None
-            self.model_name = "histogram (CPU <10ms budget, OSNet-tiny on GPU ~4ms)"
-            print(f"[ReID] CPU mode: using histogram {self.dim}d on {self.device} (0.13ms, OSNet-tiny on GPU would be ~4ms)")
-            return
-
+    def _resolve_weights_path(self) -> Optional[Path]:
+        """
+        Resolve OSNet weights: settings.REID_WEIGHTS (absolute, or relative to the
+        project root, then to backend/), else the default file name in
+        backend/models/ or <project>/models/.
+        """
+        configured = None
         try:
-            try:
-                base = models.mobilenet_v3_small(weights=None)
-            except Exception:
-                base = models.mobilenet_v3_small(weights=None)
-            self.base_features = base.features
-            self.avgpool = base.avgpool
-            self.proj = nn.Linear(576, self.dim)
-            nn.init.kaiming_normal_(self.proj.weight, mode="fan_out")
-            nn.init.constant_(self.proj.bias, 0)
-            self.model = nn.Sequential(
-                self.base_features,
-                self.avgpool,
-                nn.Flatten(),
-                self.proj,
-            )
-            self.model.eval().to(self.device)
-            self.model_name = "mobilenet_v3_small (torchvision) -> 128"
-            print(f"[ReID] Loaded MobileNetV3-Small -> {self.dim}d on {self.device}")
-            return
+            from app.config.settings import settings
+            configured = getattr(settings, "REID_WEIGHTS", None)
+        except Exception as e:  # settings import should never fail, but don't crash ReID
+            logger.warning("ReID: could not read settings (%s)", e)
+        candidates: list[Path] = []
+        if configured:
+            p = Path(configured)
+            if p.is_absolute():
+                candidates.append(p)
+            else:
+                candidates += [_PROJECT_ROOT / p, _BACKEND_ROOT / p]
+        candidates += [
+            _BACKEND_ROOT / "models" / _DEFAULT_OSNET_FILE,
+            _PROJECT_ROOT / "models" / _DEFAULT_OSNET_FILE,
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        return None
+
+    @staticmethod
+    def _import_osnet_x0_25():
+        """
+        Import torchreid's osnet_x0_25 builder. Importing the torchreid package
+        pulls in tensorboard (which breaks with some protobuf versions), so fall
+        back to loading the standalone osnet.py module file directly.
+        """
+        try:
+            from torchreid.reid.models.osnet import osnet_x0_25
+            return osnet_x0_25
         except Exception as e:
-            print(f"[ReID] MobileNet fallback failed ({e}), using histogram")
+            logger.info("ReID: torchreid package import failed (%s); loading osnet.py directly", e)
+        import importlib.util
+        spec = importlib.util.find_spec("torchreid")
+        if spec is None or not spec.submodule_search_locations:
+            raise ImportError("torchreid not installed")
+        osnet_file = Path(list(spec.submodule_search_locations)[0]) / "reid" / "models" / "osnet.py"
+        mod_spec = importlib.util.spec_from_file_location("_standalone_osnet", osnet_file)
+        module = importlib.util.module_from_spec(mod_spec)
+        mod_spec.loader.exec_module(module)  # type: ignore[union-attr]
+        return module.osnet_x0_25
+
+    def _load_model(self):
+        """
+        CPU -> colour histogram (0.13ms vs ~29ms OSNet on CPU).
+        CUDA -> OSNet x0_25 only if real weights load; otherwise histogram.
+        Random-weight networks are never used (they give meaningless embeddings).
+        """
+        self.model = None
+        self.model_name = "histogram"
+        if str(self.device) == "cpu":
+            logger.info("ReID: CPU mode, using %dd colour histogram", self.dim)
+            return
+
+        weights = self._resolve_weights_path()
+        if weights is None:
+            logger.warning("ReID: no OSNet weights found (set REID_WEIGHTS); using colour histogram")
+            return
+        try:
+            osnet_x0_25 = self._import_osnet_x0_25()
+            model = osnet_x0_25(num_classes=1041, pretrained=False)
+            ckpt = torch.load(str(weights), map_location="cpu")
+            state = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+            filtered = {k.replace("module.", ""): v for k, v in state.items() if "classifier" not in k}
+            result = model.load_state_dict(filtered, strict=False)
+            missing = [k for k in result.missing_keys if "classifier" not in k]
+            if missing:
+                raise RuntimeError(f"{len(missing)} backbone weights missing from checkpoint")
+            model.eval().to(self.device)
+            self.model = model
+            self.model_name = "osnet_x0_25 (torchreid, msmt17)"
+            # Use OSNet's native embedding size; no random projection layer.
+            with torch.no_grad():
+                out = model(torch.zeros(1, 3, self.input_h, self.input_w, device=self.device))
+                if isinstance(out, (tuple, list)):
+                    out = out[0]
+            self.dim = int(out.shape[1])
+            logger.info("ReID: loaded OSNet x0_25 from %s on %s (%dd)", weights, self.device, self.dim)
+        except Exception as e:
+            logger.warning("ReID: OSNet load failed (%s); using colour histogram", e)
             self.model = None
-            self.model_name = "histogram (no deep model)"
+            self.model_name = "histogram"
 
     def _warmup(self):
         if self.model is None:
@@ -106,8 +143,8 @@ class LightweightReIDExtractor:
             dummy = np.random.randint(0, 255, (self.input_h, self.input_w, 3), dtype=np.uint8)
             for _ in range(3):
                 self.extract_embedding(dummy, BoundingBox(x1=0, y1=0, x2=self.input_w, y2=self.input_h), _measure=False)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("ReID warmup failed: %s", e)
 
     @torch.no_grad()
     def extract_embedding(self, frame: np.ndarray, bbox: BoundingBox, _measure: bool = True) -> np.ndarray:
@@ -121,27 +158,13 @@ class LightweightReIDExtractor:
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0:
             return np.zeros(self.dim, dtype=np.float32)
-        if self.model is not None and "mobilenet" in self.model_name:
+        if self.model is not None:
             crop_resized = cv2.resize(crop, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
             crop_rgb = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2RGB)
             tensor = self.transform(crop_rgb).unsqueeze(0).to(self.device)
             feat = self.model(tensor)
-            feat = torch.nn.functional.normalize(feat, p=2, dim=1)
-            emb = feat.squeeze(0).cpu().numpy().astype(np.float32)
-        elif self.model is not None and "osnet" in self.model_name:
-            crop_resized = cv2.resize(crop, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
-            crop_rgb = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2RGB)
-            tensor = self.transform(crop_rgb).unsqueeze(0).to(self.device)
-            try:
-                feat = self.model(tensor)
-                if isinstance(feat, (tuple, list)):
-                    feat = feat[0]
-            except Exception:
-                feat = self.model(tensor)
-            if feat.shape[1] != self.dim:
-                if not hasattr(self, "_osnet_proj"):
-                    self._osnet_proj = nn.Linear(feat.shape[1], self.dim)
-                feat = self._osnet_proj(feat)
+            if isinstance(feat, (tuple, list)):
+                feat = feat[0]
             feat = torch.nn.functional.normalize(feat, p=2, dim=1)
             emb = feat.squeeze(0).cpu().numpy().astype(np.float32)
         else:
