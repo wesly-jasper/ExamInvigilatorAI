@@ -320,11 +320,11 @@ def test_reid_skips_unmatched_tracks_and_zero_vectors():
     manager = TrackingManager(reid_device="cpu")
     calls = []
 
-    def extract(image, bbox):
-        calls.append(bbox)
-        return np.zeros(8, np.float32)
+    def extract(image, bboxes):
+        calls.extend(bboxes)
+        return [np.zeros(8, np.float32) for _ in bboxes]
 
-    manager._reid_extractor = SimpleNamespace(extract_embedding=extract)
+    manager._reid_extractor = SimpleNamespace(extract_embeddings=extract)
 
     def track(track_id, misses):
         return SimpleNamespace(
