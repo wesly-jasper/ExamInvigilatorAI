@@ -57,6 +57,8 @@ class ViolationSummaryResponse(BaseModel):
     violations_by_student: Dict[str, int] = Field(default_factory=dict)
     violations_by_status: Dict[str, int] = Field(default_factory=dict)
     violations_by_session: Dict[str, int] = Field(default_factory=dict)
+    # Incidents that only reached YELLOW (not counted as violations).
+    total_warnings: int = 0
 
 
 def _enum_str(value) -> Optional[str]:

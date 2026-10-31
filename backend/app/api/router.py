@@ -56,10 +56,13 @@ async def list_session_violations(
     session_id: str,
     limit: int = Query(50, ge=0, le=1000),
     offset: int = Query(0, ge=0),
+    include_warnings: bool = Query(False, description="Also list YELLOW-only warnings"),
 ):
     require_safe_id(session_id, "session_id")
-    items = violation_service.list_events(session_id=session_id, limit=limit, offset=offset)
-    total = violation_service.count_events(session_id=session_id)
+    items = violation_service.list_events(
+        session_id=session_id, limit=limit, offset=offset, include_warnings=include_warnings,
+    )
+    total = violation_service.count_events(session_id=session_id, include_warnings=include_warnings)
     violations = []
     for item in items:
         ev = item["event"]

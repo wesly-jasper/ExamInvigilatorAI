@@ -36,6 +36,23 @@ def _enum_value(value) -> Optional[str]:
     return value.value if hasattr(value, "value") else str(value)
 
 
+def reached_red(event) -> bool:
+    """
+    True once an incident escalated to RED, i.e. it is a violation. Incidents that
+    only ever reached YELLOW are warnings: stored (the live feed shows them) but not
+    counted or listed as violations by default.
+    """
+    status = _enum_value(getattr(event, "status", None))
+    if status in ("active", "confirmed"):
+        return True
+    if status == "ended":
+        evidence = getattr(event, "evidence", None)
+        level = evidence.get("level") if isinstance(evidence, dict) else None
+        # Rows saved before levels were recorded count as violations.
+        return level is None or level == "RED"
+    return False
+
+
 class ViolationService:
     """
     Event registry keyed by event_id. Evidence lives under
@@ -255,6 +272,8 @@ class ViolationService:
             return False
         if filters.get("session_id") is not None and item["session_id"] != filters["session_id"]:
             return False
+        if not filters.get("include_warnings") and not reached_red(ev):
+            return False
         st, et = filters.get("start_time"), filters.get("end_time")
         if st is not None or et is not None:
             es, ee = get_event_interval(ev)
@@ -281,8 +300,10 @@ class ViolationService:
         end_time: Optional[float] = None,
         limit: int = 50,
         offset: int = 0,
+        include_warnings: bool = False,
     ) -> List[dict]:
-        """Filter (ANDed) and paginate, newest event_start first."""
+        """Filter (ANDed) and paginate, newest event_start first. YELLOW-only
+        warnings are left out unless include_warnings."""
         if limit < 0 or limit > 1000:
             raise ValueError("limit must be 0..1000")
         if offset < 0:
@@ -290,6 +311,7 @@ class ViolationService:
         filtered = self._filtered(dict(
             student_id=student_id, rule_id=rule_id, event_type=event_type, status=status,
             severity=severity, session_id=session_id, start_time=start_time, end_time=end_time,
+            include_warnings=include_warnings,
         ))
         filtered.sort(key=lambda item: get_event_interval(item["event"])[0], reverse=True)
         return filtered[offset: offset + limit]
@@ -300,8 +322,10 @@ class ViolationService:
         return len(self._filtered(filters))
 
     def get_summary(self) -> dict:
+        """Counts of violations (incidents that reached RED) plus the warning total."""
         with self._lock:
-            items = list(self._events.values())
+            all_items = list(self._events.values())
+        items = [item for item in all_items if reached_red(item["event"])]
         by_rule: Dict[str, int] = defaultdict(int)
         by_severity: Dict[str, int] = defaultdict(int)
         by_student: Dict[str, int] = defaultdict(int)
@@ -321,6 +345,7 @@ class ViolationService:
             "violations_by_student": dict(by_student),
             "violations_by_status": dict(by_status),
             "violations_by_session": dict(by_session),
+            "total_warnings": len(all_items) - len(items),
         }
 
     # ------------------------------------------------------------------
