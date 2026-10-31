@@ -323,6 +323,7 @@ class RuleEngine:
         self._runtime_frame_width: int | None = None
         self._runtime_frame_height: int | None = None
         self._student_desk_ids: dict[int, int | None] = {}
+        self._students_cache: tuple | None = None
 
         # Settings are read once here, never in the per-frame path.
         cfg = dict(config or {})
@@ -555,6 +556,26 @@ class RuleEngine:
             "desk_id": desk_id,
         }
 
+    def _frame_student_dicts(self, students: list, frame_id, timestamp) -> list[StudentData]:
+        """
+        ``students`` converted with _student_dict. The live loop passes the same list
+        for every student of a frame, so it is converted once per frame, not once per
+        student (50 students -> 2500 conversions). The dicts are only read.
+        """
+        key = (id(students), len(students), frame_id, float(timestamp),
+               self._runtime_frame_width, self._runtime_frame_height)
+        cached = self._students_cache
+        if cached is not None and cached[0] == key and cached[1] is students:
+            return cached[2]
+        converted = []
+        for other in students:
+            try:
+                converted.append(self._student_dict(other))
+            except Exception as exc:
+                logger.debug(f"Skipping malformed student state: {exc}")
+        self._students_cache = (key, students, converted)
+        return converted
+
     def evaluate(
         self,
         behavior_state,  # StudentBehaviorState or student dict
@@ -590,14 +611,8 @@ class RuleEngine:
         students_list: list[StudentData] = [student]
         if students is not None and (self._desk_map or self._exchange_wrist_distance > 0):
             # Other students only matter for ITEM_EXCHANGE.
-            for other in students:
-                try:
-                    other_dict = self._student_dict(other)
-                except Exception as exc:
-                    logger.debug(f"Skipping malformed student state: {exc}")
-                    continue
-                if int(other_dict.get("student_id", -1)) != student_id:
-                    students_list.append(other_dict)
+            students_list += [d for d in self._frame_student_dicts(students, frame_id, timestamp)
+                              if int(d.get("student_id", -1)) != student_id]
 
         _, changed = self.update(student, students_list, timestamp=float(timestamp), frame_id=frame_id)
         return changed
@@ -987,6 +1002,7 @@ class RuleEngine:
         self._student_desk_ids.clear()
         self._runtime_frame_width = None
         self._runtime_frame_height = None
+        self._students_cache = None
         self._history.clear()
 
     def get_results(self) -> dict[int, StudentRuleResults]:

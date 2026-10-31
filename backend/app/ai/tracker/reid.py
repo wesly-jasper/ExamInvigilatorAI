@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -17,6 +18,8 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[3]   # backend/
 _PROJECT_ROOT = _BACKEND_ROOT.parent
 _DEFAULT_OSNET_FILE = "osnet_x0_25_msmt17.pt"
 REID_MAX_BATCH = 64
+# CUDA-graph batch sizes: a batch runs in the smallest bucket that fits, padded.
+REID_GRAPH_BUCKETS = (8, 16, 32, REID_MAX_BATCH)
 
 
 class LightweightReIDExtractor:
@@ -38,6 +41,9 @@ class LightweightReIDExtractor:
         self.input_h, self.input_w = input_size
         self.model: Optional[nn.Module] = None
         self.model_name = "uninitialized"
+        # bucket size -> (static input, graph, static output); empty = eager forward.
+        self._graphs: dict[int, tuple[torch.Tensor, "torch.cuda.CUDAGraph", torch.Tensor]] = {}
+        self._graph_lock = threading.Lock()
         self._load_model()
 
         self.transform = T.Compose([
@@ -146,6 +152,51 @@ class LightweightReIDExtractor:
                 self.extract_embedding(dummy, BoundingBox(x1=0, y1=0, x2=self.input_w, y2=self.input_h), _measure=False)
         except Exception as e:
             logger.warning("ReID warmup failed: %s", e)
+        self._capture_graphs()
+
+    @torch.no_grad()
+    def _capture_graphs(self) -> None:
+        """
+        Record OSNet as CUDA graphs. Its ~200 small kernels are launch-bound (~40 ms
+        per call on a laptop GPU whatever the batch size); replaying a graph is one
+        launch (~10 ms). Eval-mode rows are independent, so padding does not change
+        any embedding. Any failure keeps the eager forward.
+        """
+        if self.model is None or self.device.type != "cuda":
+            return
+        graphs = {}
+        try:
+            for size in REID_GRAPH_BUCKETS:
+                static_in = torch.zeros(size, 3, self.input_h, self.input_w, device=self.device)
+                side = torch.cuda.Stream(device=self.device)
+                side.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side):
+                    for _ in range(2):
+                        self.model(static_in)
+                torch.cuda.current_stream(self.device).wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                # thread_local: YOLO may be running on the GPU from another thread.
+                with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+                    out = self.model(static_in)
+                    static_out = out[0] if isinstance(out, (tuple, list)) else out
+                graphs[size] = (static_in, graph, static_out)
+        except Exception as e:
+            logger.warning("ReID: CUDA graph capture failed (%s); using eager forward", e)
+            return
+        self._graphs = graphs
+        logger.info("ReID: CUDA graphs captured for batch sizes %s", list(graphs))
+
+    def _forward(self, batch: torch.Tensor) -> torch.Tensor:
+        n = int(batch.shape[0])
+        size = next((s for s in REID_GRAPH_BUCKETS if s >= n), None) if self._graphs else None
+        if size is None:
+            feat = self.model(batch)
+            return feat[0] if isinstance(feat, (tuple, list)) else feat
+        static_in, graph, static_out = self._graphs[size]
+        with self._graph_lock:
+            static_in[:n].copy_(batch)
+            graph.replay()
+            return static_out[:n].clone()
 
     def extract_embedding(self, frame: np.ndarray, bbox: BoundingBox, _measure: bool = True) -> np.ndarray:
         return self.extract_embeddings(frame, [bbox])[0]
@@ -176,9 +227,7 @@ class LightweightReIDExtractor:
                     ))
                     for _, crop in chunk
                 ]).to(self.device)
-                feat = self.model(batch)
-                if isinstance(feat, (tuple, list)):
-                    feat = feat[0]
+                feat = self._forward(batch)
                 feat = torch.nn.functional.normalize(feat, p=2, dim=1).cpu().numpy().astype(np.float32)
                 for (idx, _), row in zip(chunk, feat):
                     embs[idx] = row
