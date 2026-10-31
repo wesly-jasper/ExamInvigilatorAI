@@ -8,7 +8,7 @@ from typing import Optional
 
 from loguru import logger
 
-from app.config.settings import settings
+from app.config.settings import diagnostic_log_path, settings
 
 
 def is_diagnostic_frame(frame_id: int) -> bool:
@@ -19,26 +19,9 @@ def is_diagnostic_frame(frame_id: int) -> bool:
 
 
 def _log_path() -> Path:
-    # Resolve relative to project root (backend/..)
-    # settings.DIAGNOSTIC_LOG_PATH is "backend/logs/tracking_diagnostic.log"
-    # When run from backend/, it's "logs/tracking_diagnostic.log" - handle both
-    p = Path(settings.DIAGNOSTIC_LOG_PATH)
-    if not p.is_absolute():
-        # Try from project root first
-        # __file__ is backend/app/core/diagnostic.py -> parents[3] is project root
-        try:
-            project_root = Path(__file__).resolve().parents[3]
-            candidate = project_root / p
-            # If candidate's parent exists, use it
-            candidate.parent.mkdir(parents=True, exist_ok=True)
-            return candidate
-        except Exception as exc:
-            logger.warning(f"Diagnostic log dir unavailable under project root: {exc}")
-        # Fallback: relative to cwd
-        p.parent.mkdir(parents=True, exist_ok=True)
-        return p
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
+    path = diagnostic_log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def diagnostic_log(frame_id: int, text: str):
