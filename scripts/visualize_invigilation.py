@@ -5,7 +5,7 @@ Runs a video through the same pipeline as the live session (backend/app/api/v1/l
 and shows / saves the annotated result, with a large current-FPS readout:
 
   shared YOLO pose detector (device / half / image size from settings, warmed up)
-  -> batched detection on every LIVE_FRAME_STRIDE-th frame
+  -> batched detection on every LIVE_FRAME_STRIDE-th frame, prefetched on a worker thread
   -> TrackingManager (Kalman + Hungarian + ReID)
   -> head pose from keypoints, wrists + shoulder-based reach region
   -> BehaviorFusion -> RuleEngine (HANDS_OFF_DESK, PEEPING, ITEM_EXCHANGE; YELLOW/RED timers)
@@ -47,9 +47,10 @@ from app.ai.video.capture import OpenCVCapture
 from app.ai.video.manager import VideoManager
 from app.api.v1.live import (
     _current_keypoints,
-    _detect_frames,
     _draw_hud,
     _head_from_track,
+    _prefetched_detections,
+    _read_batch,
     _wrist_region,
     _wrists_from_track,
 )
@@ -132,8 +133,9 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
     head_estimator = HeadPoseEstimator()
     confirmation_gaps = ConfirmationGapTracker(settings.RULE_GAP_RESET_SECONDS)
 
-    print("Loading detector (includes warm-up)...")
+    print("Loading detector, ReID and MediaPipe (includes warm-up)...")
     detector.start()
+    tracker.warm_up()
     if not video.start():
         print("ERROR: could not open video")
         detector.stop()
@@ -160,33 +162,9 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
             if frame is None or int(frame.frame_id) % stride == 0:
                 return frame
 
-    pending: list = []
     try:
-        while True:
-            if not pending:
-                f = read_analysed()
-                if f is None:
-                    if not video.is_running():
-                        f = read_analysed()
-                        if f is None:
-                            break
-                    else:
-                        time.sleep(0.005)
-                        continue
-                batch_frames = [f]
-                while len(batch_frames) < 2:
-                    nxt = read_analysed()
-                    if nxt is not None:
-                        batch_frames.append(nxt)
-                    elif not video.is_running():
-                        break
-                    else:
-                        time.sleep(0.002)
-                t0 = time.perf_counter()
-                batch_dets = _detect_frames(detector, batch_frames)
-                infer_ms = (time.perf_counter() - t0) * 1000.0 / len(batch_frames)
-                pending = list(zip(batch_frames, batch_dets))
-            f, dets = pending.pop(0)
+        # Detection of the next frames overlaps tracking/rules of the current one (as in live.py).
+        for f, dets, infer_ms in _prefetched_detections(lambda: _read_batch(read_analysed, video), detector):
 
             tracks = tracker.update(dets, frame=f)
             frame_ts = float(f.timestamp)
@@ -340,6 +318,7 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
             _log_events(rule_engine.finalize_active_events(last_ts, last_frame_id), last_ts)
         video.stop()
         detector.stop()
+        tracker.close()
         if writer is not None:
             writer.release()
         if not headless:

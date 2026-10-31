@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -484,6 +485,57 @@ def _detect_frames(detector: DetectionManager, frames: list) -> list[list]:
     return results
 
 
+def _read_batch(read_frame, video: VideoManager, size: int = 2) -> list:
+    """Up to ``size`` frames from ``read_frame``; waits for the decoder, [] once the video is done."""
+    frames: list = []
+    while len(frames) < size:
+        frame = read_frame()
+        if frame is not None:
+            frames.append(frame)
+        elif not video.is_running():
+            # Capture ended: drain frames queued before it stopped.
+            frame = read_frame()
+            if frame is None:
+                break
+            frames.append(frame)
+        elif frames:
+            time.sleep(0.002)
+        else:
+            time.sleep(0.005)
+    return frames
+
+
+def _prefetched_detections(next_batch, detector: DetectionManager):
+    """
+    Yield (frame, detections, inference_ms per frame) in order. The next batch is read
+    and detected on a worker thread while the caller tracks and evaluates the current
+    one, so GPU detection overlaps the CPU-side work. Results are the same as
+    detecting inline; closing the generator waits for the batch in flight.
+    """
+    def detect(batch):
+        t0 = time.perf_counter()
+        detections = _detect_frames(detector, batch)
+        return detections, (time.perf_counter() - t0) * 1000.0 / max(1, len(batch))
+
+    def read_and_detect():
+        batch = next_batch()
+        return (batch, *detect(batch)) if batch else None
+
+    pool = ThreadPoolExecutor(1, thread_name_prefix="detect")
+    try:
+        pending = pool.submit(read_and_detect)
+        while True:
+            ready = pending.result()
+            if ready is None:
+                return
+            pending = pool.submit(read_and_detect)
+            batch, detections, inference_ms = ready
+            for frame, dets in zip(batch, detections):
+                yield frame, dets, inference_ms
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], video_id: str):
     sess = _get_live_session(session_id)
     if not sess:
@@ -564,6 +616,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
         except Exception as e:
             _set_session(session_id, state="error", error=f"Detector start failed: {e}", running=False)
             return
+        tracker.warm_up()
         with live_lock:
             cur = live_sessions.get(session_id)
             if not cur or not cur.get("running", False):
@@ -573,7 +626,6 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
 
         throughput_window_start = time.perf_counter()
         throughput_window_frames = 0
-        pending: list = []
         # Analyse every Nth frame: rules run on media time, so ~8 analysed fps is
         # enough, and the live view keeps pace with the video on a laptop GPU.
         stride = max(1, int(settings.LIVE_FRAME_STRIDE))
@@ -584,36 +636,11 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                 if frame is None or int(frame.frame_id) % stride == 0:
                     return frame
 
-        while True:
-            if not pending:
-                with live_lock:
-                    cur = live_sessions.get(session_id)
-                    if not cur or not cur.get("running", True):
-                        break
-                f = read_analysed()
-                if f is None:
-                    if not video.is_running():
-                        # Capture ended: drain frames queued before stopping.
-                        f = read_analysed()
-                        if f is None:
-                            break
-                    else:
-                        time.sleep(0.005)
-                        continue
-                batch_frames = [f]
-                while len(batch_frames) < 2:
-                    next_frame = read_analysed()
-                    if next_frame is not None:
-                        batch_frames.append(next_frame)
-                    elif not video.is_running():
-                        break
-                    else:
-                        time.sleep(0.002)
-                t0 = time.perf_counter()
-                batch_dets = _detect_frames(detector, batch_frames)
-                inference_ms = (time.perf_counter() - t0) * 1000.0 / max(1, len(batch_frames))
-                pending = list(zip(batch_frames, batch_dets))
-            f, dets = pending.pop(0)
+        for f, dets, inference_ms in _prefetched_detections(lambda: _read_batch(read_analysed, video), detector):
+            with live_lock:
+                cur = live_sessions.get(session_id)
+                if not cur or not cur.get("running", True):
+                    break
 
             try:
                 tracks = tracker.update(dets, frame=f)
@@ -848,6 +875,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
             detector.stop()
         except Exception as exc:
             app_logger.warning(f"Detector stop failed for {session_id}: {exc}")
+        tracker.close()
         evidence_buffer.mark_complete()
         _finish_evidence_in_background(evidence_threads, evidence_buffer, session_id)
         hub.close()
