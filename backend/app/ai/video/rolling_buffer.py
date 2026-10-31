@@ -3,9 +3,12 @@ Rolling Original Frame Buffer.
 
 Thread-safe, time-based rolling buffer of ORIGINAL (unannotated) frames used to
 cut evidence clips. To bound memory, frames are stored JPEG-encoded and decoded
-lazily when a consumer reads ``frame.image``. Frames pinned for an event survive
-rolling eviction, but each pin keeps at most ``max_pin_seconds`` of footage.
+lazily when a consumer reads ``frame.image``. Encoding (~10-20 ms per HD frame)
+runs on a background thread so the capture thread only pays for a copy; frames
+are readable (raw) immediately. Frames pinned for an event survive rolling
+eviction, but each pin keeps at most ``max_pin_seconds`` of footage.
 """
+import queue
 import threading
 import time
 from collections import deque
@@ -17,37 +20,64 @@ from loguru import logger
 
 from app.ai.video.frame import Frame
 
+# Encoder backlog above which add() encodes synchronously (bounds raw-frame memory).
+MAX_PENDING_ENCODES = 30
+# The encoder thread exits after this long without work; add() restarts it.
+ENCODER_IDLE_SECONDS = 5.0
+
 
 class BufferedFrame:
-    """Frame-compatible record holding a JPEG; ``image`` decodes on access."""
+    """
+    Frame-compatible record holding a raw copy until encode() replaces it with a
+    JPEG; ``image`` returns the raw copy or decodes the JPEG on access.
+    """
 
-    __slots__ = ("_jpeg", "_raw", "frame_id", "timestamp", "fps", "source_id", "metadata", "shape")
+    __slots__ = ("_jpeg", "_raw", "_quality", "frame_id", "timestamp", "fps", "source_id", "metadata", "shape")
 
     def __init__(self, image: np.ndarray, frame_id: int, timestamp: float, fps: float,
-                 source_id: str, metadata: Optional[dict], jpeg_quality: int):
+                 source_id: str, metadata: Optional[dict], jpeg_quality: int, encode_now: bool = True):
         self.frame_id = frame_id
         self.timestamp = float(timestamp)
         self.fps = float(fps)
         self.source_id = source_id
         self.metadata: Dict[str, Any] = dict(metadata) if metadata else {}
         self.shape = tuple(image.shape)
+        self._quality = int(jpeg_quality)
         self._jpeg: Optional[bytes] = None
-        self._raw: Optional[np.ndarray] = None
-        ok, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+        # Independent copy: the incoming frame is never mutated or retained.
+        self._raw: Optional[np.ndarray] = image.copy()
+        if encode_now:
+            self.encode()
+
+    def encode(self) -> None:
+        """Replace the raw copy with a JPEG (idempotent, safe while readers run)."""
+        raw = self._raw
+        if raw is None or self._jpeg is not None:
+            return
+        ok, buf = cv2.imencode(".jpg", raw, [int(cv2.IMWRITE_JPEG_QUALITY), self._quality])
         if ok:
+            # Publish the JPEG before dropping the raw copy so readers always find one.
             self._jpeg = buf.tobytes()
-        else:  # pragma: no cover - encoding failure is exceptional
-            self._raw = image.copy()
+            self._raw = None
+
+    @property
+    def encoded(self) -> bool:
+        return self._jpeg is not None
 
     @property
     def image(self) -> np.ndarray:
-        if self._raw is not None:
-            return self._raw
+        raw = self._raw
+        if raw is not None:
+            return raw
         return cv2.imdecode(np.frombuffer(self._jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
 
     @property
     def nbytes(self) -> int:
-        return len(self._jpeg) if self._jpeg is not None else int(self._raw.nbytes)
+        jpeg = self._jpeg
+        if jpeg is not None:
+            return len(jpeg)
+        raw = self._raw
+        return int(raw.nbytes) if raw is not None else 0
 
     def to_frame(self) -> Frame:
         return Frame(image=self.image, frame_id=self.frame_id, timestamp=self.timestamp,
@@ -88,15 +118,53 @@ class RollingOriginalBuffer:
         self._pin_start_times: Dict[str, float] = {}
         self._closed = False
         self._total_added = 0
+        self._encode_queue: "queue.Queue[BufferedFrame]" = queue.Queue()
+        self._encoder: Optional[threading.Thread] = None
+
+    def _encoder_loop(self) -> None:
+        while True:
+            try:
+                frame = self._encode_queue.get(timeout=ENCODER_IDLE_SECONDS)
+            except queue.Empty:
+                with self._lock:
+                    if self._encode_queue.empty():
+                        self._encoder = None
+                        return
+                continue
+            try:
+                frame.encode()
+            except Exception as exc:  # keep the raw copy; never kill the encoder
+                logger.warning(f"Evidence frame encode failed for frame {frame.frame_id}: {exc}")
+
+    def _schedule_encode(self, stored: BufferedFrame) -> None:
+        if self._encode_queue.qsize() >= MAX_PENDING_ENCODES:
+            stored.encode()  # encoder is behind: apply backpressure on the caller
+            return
+        self._encode_queue.put(stored)
+        with self._lock:
+            if self._encoder is None:
+                self._encoder = threading.Thread(target=self._encoder_loop, name="evidence-encoder", daemon=True)
+                self._encoder.start()
+
+    def flush_encoding(self, timeout: float = 5.0) -> bool:
+        """Wait until every queued frame is encoded (tests/diagnostics)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if all(f.encoded for f in self.get_all()):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
     def add(self, frame: Frame) -> None:
-        """Add an original frame (thread-safe)."""
+        """Add an original frame (thread-safe); JPEG encoding happens in the background."""
         if frame is None or frame.image is None:
             return
         stored = BufferedFrame(
             frame.image, frame.frame_id, frame.timestamp, frame.fps, frame.source_id,
-            frame.metadata, self.jpeg_quality,
+            frame.metadata, self.jpeg_quality, encode_now=False,
         )
+        self._schedule_encode(stored)
         with self._lock:
             self._frames.append(stored)
             self._total_added += 1
