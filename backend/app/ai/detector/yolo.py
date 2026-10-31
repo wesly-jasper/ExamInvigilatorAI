@@ -9,7 +9,7 @@ from app.ai.detector.base import Detector
 from app.ai.detector.metrics import DetectorMetrics
 from app.ai.detector.models import BoundingBox, Detection
 from app.ai.video.frame import Frame
-from app.config.settings import settings
+from app.config.settings import resolve_device, resolve_half, resolve_image_size, settings
 from app.core.diagnostic import diagnostic_log, is_diagnostic_frame
 
 logger = logging.getLogger(__name__)
@@ -43,20 +43,6 @@ def resolve_model_path(configured: str) -> Path:
     return (_PROJECT_ROOT / p).resolve()
 
 
-def resolve_device(configured: str) -> str:
-    """Use the configured device, falling back to CPU when CUDA is requested but unavailable."""
-    device = str(configured or "cpu")
-    if device.startswith("cuda") or device.isdigit():
-        try:
-            import torch
-            if not torch.cuda.is_available():
-                logger.warning("DEVICE=%s requested but CUDA is unavailable; falling back to CPU", device)
-                return "cpu"
-        except ImportError:
-            return "cpu"
-    return device
-
-
 class YOLODetector(Detector):
     """
     Ultralytics YOLO person detector (default model: yolo26n-pose, 17 COCO keypoints).
@@ -71,21 +57,39 @@ class YOLODetector(Detector):
         self.metrics = DetectorMetrics()
         self.device = "cpu"
         self.half = False
+        self.imgsz = settings.YOLO_IMAGE_SIZE
 
     def load_model(self) -> None:
         model_path = resolve_model_path(settings.YOLO_MODEL)
-        self.device = resolve_device(getattr(settings, "DEVICE", "cpu"))
-        self.half = bool(getattr(settings, "YOLO_HALF", False)) and self.device != "cpu"
-        logger.info("Loading YOLO model %s on %s (half=%s)", model_path, self.device, self.half)
+        self.device = resolve_device()
+        self.half = resolve_half()
+        self.imgsz = resolve_image_size()
+        if self.imgsz != settings.YOLO_IMAGE_SIZE:
+            logger.warning(
+                "Running YOLO on CPU: inference size lowered from %s to %s (YOLO_IMAGE_SIZE_CPU)",
+                settings.YOLO_IMAGE_SIZE, self.imgsz,
+            )
+        logger.info("Loading YOLO model %s on %s (half=%s, imgsz=%s)", model_path, self.device, self.half, self.imgsz)
         self.model = YOLO(str(model_path))
+        self._warm_up()
+
+    def _warm_up(self) -> None:
+        """One dummy inference so the first live frame doesn't pay for CUDA/kernel setup."""
+        try:
+            t0 = time.perf_counter()
+            self._predict(np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8))
+            logger.info("YOLO warm-up took %.0f ms", (time.perf_counter() - t0) * 1000.0)
+        except Exception as exc:  # warm-up is an optimisation only
+            logger.warning("YOLO warm-up failed: %s", exc)
 
     def _predict(self, source, **extra):
         return self.model.predict(
             source,
-            imgsz=settings.YOLO_IMAGE_SIZE,
+            imgsz=self.imgsz,
             conf=settings.YOLO_CONFIDENCE,
             iou=settings.YOLO_IOU,
             device=self.device,
+            half=self.half,
             verbose=settings.YOLO_VERBOSE,
             **extra,
         )

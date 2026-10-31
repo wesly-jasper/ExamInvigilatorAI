@@ -29,7 +29,7 @@ from app.ai.tracker.matcher import HungarianMatcher
 from app.ai.tracker.models import TrackState
 from app.ai.tracker.track import StudentTrack
 from app.ai.video.frame import Frame
-from app.config.settings import settings
+from app.config.settings import resolve_reid_device, settings
 from app.core.diagnostic import diagnostic_log, is_diagnostic_frame
 
 logger = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ class TrackingManager:
         tentative_lost_grace: int = 15,
         reid_enabled: bool = True,
         reid_refresh_interval: int = 30,
-        reid_device: str = "cpu",
+        reid_device: Optional[str] = None,
         reid_dim: int = 128,
         appearance_weight: float = 0.2,
         motion_weight: float = 0.8,
@@ -122,7 +122,7 @@ class TrackingManager:
         # ReID (event-triggered)
         self.reid_enabled = reid_enabled
         self.reid_refresh_interval = reid_refresh_interval
-        self.reid_device = reid_device
+        self.reid_device = reid_device if reid_device is not None else resolve_reid_device()
         self.reid_dim = reid_dim
         self._reid_extractor = None
         self._reid_extractor_info = None
@@ -174,6 +174,9 @@ class TrackingManager:
         self.window_pose_extractions = 0
         self.last_window_pose_extractions = 0
         self.total_mediapipe_extractions = 0
+        # MediaPipe runs (attempts) vs runs that found a face (extractions).
+        self.total_mediapipe_attempts = 0
+        self.window_mediapipe_attempts = 0
         self.window_mediapipe_extractions = 0
         self.last_window_mediapipe_extractions = 0
         self.total_orientation_extractions = 0
@@ -379,6 +382,13 @@ class TrackingManager:
         self.last_window_rescued, self.window_rescued = self.window_rescued, 0
         self.last_window_reid_extractions, self.window_reid_extractions = self.window_reid_extractions, 0
         self.last_window_pose_extractions, self.window_pose_extractions = self.window_pose_extractions, 0
+        if self.window_mediapipe_attempts:
+            logger.info(
+                "MediaPipe head pose: face found in %d/%d runs (%.0f%%) over the last 100 frames",
+                self.window_mediapipe_extractions, self.window_mediapipe_attempts,
+                100.0 * self.window_mediapipe_extractions / self.window_mediapipe_attempts,
+            )
+        self.window_mediapipe_attempts = 0
         self.last_window_mediapipe_extractions, self.window_mediapipe_extractions = self.window_mediapipe_extractions, 0
         self.last_window_orientation_extractions, self.window_orientation_extractions = self.window_orientation_extractions, 0
         self._window_frames = 0
@@ -563,6 +573,8 @@ class TrackingManager:
                 logger.warning("MediaPipe head pose failed for track %s: %s", track.track_id, e)
                 result = None
             self._mediapipe_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            self.total_mediapipe_attempts += 1
+            self.window_mediapipe_attempts += 1
             if result is None:
                 self._mp3d_cache[track.track_id] = (self._frame_index, None)
                 continue

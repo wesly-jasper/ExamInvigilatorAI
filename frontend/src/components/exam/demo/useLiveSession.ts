@@ -109,10 +109,18 @@ export function useLiveSession() {
     setCurrentOperation("Waiting to start...");
   }, []);
 
-  const start = useCallback(() => {
+  const start = useCallback(async () => {
     if (!media) return;
     window.clearTimeout(phaseTimerRef.current);
-    void cleanupRef.current?.();
+    const stopPrevious = cleanupRef.current;
+    cleanupRef.current = null;
+    if (stopPrevious) {
+      // Free the previous backend session first, or a retry can hit the session limit.
+      setPhase("processing");
+      setCurrentStage("STOPPING");
+      setCurrentOperation("Stopping the previous analysis...");
+      await stopPrevious();
+    }
     setPhase("processing");
     setProgress(0);
     setCurrentStage("STARTING");
@@ -166,7 +174,7 @@ export function useLiveSession() {
 
   const retry = useCallback(() => {
     setPipelineError("");
-    start();
+    void start();
   }, [start]);
 
   return {
