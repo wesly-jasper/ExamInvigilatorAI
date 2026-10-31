@@ -118,10 +118,11 @@ be uploaded from the UI (stored in `uploads/`).
 cp .env.example .env     # PowerShell: Copy-Item .env.example .env
 ```
 
-`.env` is read from the directory the backend is **started in**. With
-`cd backend` (below) place it at `backend/.env`; when starting from the
-repository root with `--app-dir backend`, use the root `.env`. Relative paths in
-settings are resolved against the repository root either way.
+The backend always reads `.env` from the **repository root**, whether it is
+started from `backend/` or from the root. Real environment variables override
+values in `.env`. Relative paths in settings are resolved against the
+repository root. Model weights go in `models/` (`YOLO_MODEL` defaults to
+`models/yolo26n-pose.pt`).
 
 ---
 
@@ -149,7 +150,7 @@ Open <http://localhost:8080>. In development Vite proxies `/api` to
 `http://127.0.0.1:8000`. For production builds (`npm run build`) set
 `VITE_API_URL` to the backend origin, e.g.
 `VITE_API_URL=https://invigilation.example.edu npm run build`, and add the
-frontend origin to the backend's `CORS_ORIGINS` environment variable.
+frontend origin to `CORS_ORIGINS` in `.env`.
 
 ### Tests
 
@@ -210,8 +211,8 @@ All settings live in `backend/app/config/settings.py` and can be overridden in
 | `RULE_GAP_RESET_SECONDS` | `1.0` | A student lost/occluded longer than this restarts their rule timers |
 | `DESK_CALIBRATION_FILE` | unset | Optional desk polygon map (see below) |
 | `DEBUG` | `false` | Debug logging |
-
-`CORS_ORIGINS` (comma-separated) is read from the process environment.
+| `LOG_DIR` | `logs` | Application log (`app.log`) and, with `DIAGNOSTIC_MODE`, `tracking_diagnostic.log` |
+| `CORS_ORIGINS` | `http://localhost:8080`, `http://127.0.0.1:8080`, plus Vite/CRA dev ports | Comma-separated browser origins allowed to call the API |
 
 ---
 

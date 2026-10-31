@@ -388,9 +388,11 @@ function uploadVideoFile(
       const fallback =
         xhr.status === 413
           ? "The video is too large to upload."
-          : xhr.status === 400
+          : xhr.status === 415
             ? "The file is not a valid MP4 video."
-            : `Upload failed (${xhr.status})`;
+            : xhr.status === 400
+              ? "The uploaded file is empty."
+              : `Upload failed (${xhr.status})`;
       reject(new ApiError(detailMessage(payload) ?? fallback, xhr.status));
     };
     xhr.onerror = () =>
