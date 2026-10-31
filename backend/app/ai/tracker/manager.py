@@ -17,8 +17,10 @@ Verbose tracing is only produced for frames covered by DIAGNOSTIC_MODE
 (app.core.diagnostic.is_diagnostic_frame).
 """
 import logging
+import queue
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 import numpy as np
@@ -140,6 +142,10 @@ class TrackingManager:
         self.mediapipe_interval = max(1, int(getattr(settings, "MEDIAPIPE_HEAD_POSE_INTERVAL", 5)))
         # Cap face-mesh runs per frame (~10 ms each); the most overdue tracks go first.
         self.mediapipe_max_per_frame = max(1, int(getattr(settings, "MEDIAPIPE_MAX_FACES_PER_FRAME", 8)))
+        self.mediapipe_workers = max(1, int(getattr(settings, "MEDIAPIPE_WORKERS", 4)))
+        # Face Mesh is not thread-safe: each worker borrows its own instance from this queue.
+        self._mp_instances: Optional[queue.SimpleQueue] = None
+        self._mp_pool: Optional[ThreadPoolExecutor] = None
         # Body orientation (weighted keypoint fusion)
         self.orientation_enabled = bool(getattr(settings, "ORIENTATION_ENABLED", False))
         self.orientation_history_size = int(getattr(settings, "ORIENTATION_HISTORY_SIZE", 7))
@@ -242,6 +248,71 @@ class TrackingManager:
                 return None
             self._head_pose_3d_estimator = est
         return self._head_pose_3d_estimator
+
+    def warm_up(self) -> None:
+        """
+        Load ReID (and capture its CUDA graphs) and MediaPipe now instead of on the
+        first frames, where they would stall the pipeline while detection already
+        runs on another thread.
+        """
+        _ = self.reid_extractor
+        _ = self.head_pose_3d_estimator
+
+    def close(self) -> None:
+        """Stop the MediaPipe worker threads and release their Face Mesh instances."""
+        if self._mp_pool is not None:
+            self._mp_pool.shutdown(wait=True)
+            self._mp_pool = None
+        while self._mp_instances is not None and not self._mp_instances.empty():
+            est = self._mp_instances.get()
+            if est is not self._head_pose_3d_estimator:
+                est.close()
+        self._mp_instances = None
+
+    def _new_head_pose_3d_estimator(self):
+        from app.ai.behavior.head_pose_3d import HeadPose3DEstimator
+
+        return HeadPose3DEstimator(
+            min_detection_confidence=self.mediapipe_min_detection,
+            min_tracking_confidence=self.mediapipe_min_tracking,
+            padding=self.mediapipe_padding,
+        )
+
+    def _estimate_heads_3d(self, estimator, jobs: list[tuple]) -> list[tuple[Any, float]]:
+        """
+        (result or None, latency_ms) per (image, bbox, keypoints) job, in job order.
+        Jobs run on up to `mediapipe_workers` threads, each with its own Face Mesh
+        (MediaPipe releases the GIL); a failed job gives None.
+        """
+        def run(est, job):
+            t0 = time.perf_counter()
+            try:
+                result = est.estimate(*job)
+            except Exception as e:
+                logger.warning("MediaPipe head pose failed: %s", e)
+                result = None
+            return result, (time.perf_counter() - t0) * 1000.0
+
+        if self.mediapipe_workers <= 1 or len(jobs) <= 1:
+            return [run(estimator, job) for job in jobs]
+        if self._mp_pool is None:
+            self._mp_instances = queue.SimpleQueue()
+            self._mp_instances.put(estimator)
+            try:
+                for _ in range(self.mediapipe_workers - 1):
+                    self._mp_instances.put(self._new_head_pose_3d_estimator())
+            except Exception as e:
+                logger.warning("Extra MediaPipe instances unavailable (%s); fewer workers", e)
+            self._mp_pool = ThreadPoolExecutor(self.mediapipe_workers, thread_name_prefix="mediapipe")
+
+        def borrowed(job):
+            est = self._mp_instances.get()
+            try:
+                return run(est, job)
+            finally:
+                self._mp_instances.put(est)
+
+        return list(self._mp_pool.map(borrowed, jobs))
 
     @property
     def orientation_estimator(self):
@@ -565,6 +636,12 @@ class TrackingManager:
             candidates.append((track, det, last_run, cached, due))
         due_runs = sorted((c for c in candidates if c[4]), key=lambda c: -1 if c[2] is None else c[2])
         selected = {id(c[0]) for c in due_runs[: self.mediapipe_max_per_frame]}
+        to_run = [c for c in candidates if id(c[0]) in selected]
+        outputs = self._estimate_heads_3d(estimator, [
+            (frame.image, (int(det.bbox.x1), int(det.bbox.y1), int(det.bbox.x2), int(det.bbox.y2)), _det_keypoints(det))
+            for _, det, *_ in to_run
+        ])
+        results_by_track = {id(c[0]): out for c, out in zip(to_run, outputs)}
         for track, det, last_run, cached, due in candidates:
             if id(track) not in selected:
                 if cached is not None:
@@ -572,14 +649,8 @@ class TrackingManager:
                     self._append_pose(track, pose)
                 continue
 
-            bbox = (int(det.bbox.x1), int(det.bbox.y1), int(det.bbox.x2), int(det.bbox.y2))
-            t0 = time.perf_counter()
-            try:
-                result = estimator.estimate(frame.image, bbox, _det_keypoints(det))
-            except Exception as e:
-                logger.warning("MediaPipe head pose failed for track %s: %s", track.track_id, e)
-                result = None
-            self._mediapipe_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            result, latency_ms = results_by_track[id(track)]
+            self._mediapipe_latencies_ms.append(latency_ms)
             self.total_mediapipe_attempts += 1
             self.window_mediapipe_attempts += 1
             if result is None:
