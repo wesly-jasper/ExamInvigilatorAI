@@ -180,7 +180,7 @@ def encode_evidence_video(output: Path, frames_iter, fps: float, size: tuple) ->
     Write frames to ``output`` (mp4). ``frames_iter`` is a zero-arg callable
     returning a fresh iterator. Returns (codec_description, frame_count).
     """
-    tmp_mp4 = output.with_name("_tmp_" + output.name)
+    tmp_mp4 = output.with_name(f"_tmp_{uuid.uuid4().hex[:8]}_{output.name}")
     ffmpeg_path = find_ffmpeg()
     try:
         if ffmpeg_path:
@@ -196,14 +196,20 @@ def encode_evidence_video(output: Path, frames_iter, fps: float, size: tuple) ->
                     command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                     creationflags=FFMPEG_CREATIONFLAGS,
                 )
-                count = 0
                 try:
-                    for img in frames_iter():
-                        proc.stdin.write(img.tobytes())
-                        count += 1
-                except BrokenPipeError:
-                    pass
-                _, stderr = proc.communicate(timeout=300)
+                    count = 0
+                    try:
+                        for img in frames_iter():
+                            proc.stdin.write(img.tobytes())
+                            count += 1
+                    except BrokenPipeError:
+                        pass
+                    _, stderr = proc.communicate(timeout=300)
+                finally:
+                    # Never leave ffmpeg running (timeout, frame iterator error, ...).
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
                 if proc.returncode == 0 and _validate_video(tmp_mp4):
                     os.replace(tmp_mp4, output)
                     return "h264(ffmpeg)", count

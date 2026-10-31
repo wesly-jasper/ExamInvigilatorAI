@@ -189,12 +189,15 @@ All settings live in `backend/app/config/settings.py` and can be overridden in
 | `YOLO_MODEL` | `models/yolo26n-pose.pt` | Pose weights path |
 | `DEVICE` | `cuda` | `cuda`, `cuda:N` or `cpu`; falls back to CPU if CUDA is unavailable |
 | `YOLO_IMAGE_SIZE` | `1536` | Inference resolution (higher = small/far students detected better, slower) |
+| `YOLO_IMAGE_SIZE_CPU` | `640` | Upper limit on the inference resolution when running on CPU |
 | `YOLO_CONFIDENCE` / `YOLO_IOU` | `0.20` / `0.65` | Detection confidence and NMS IoU |
 | `YOLO_HALF` | `true` | FP16 inference (CUDA only) |
+| `REID_DEVICE` | `auto` | Appearance ReID device; `auto` follows the detector, `cpu` forces the colour-histogram fallback |
 | `DATABASE_PATH` | `backend/data/invigilation.sqlite3` | SQLite store for violations and evidence |
 | `EVIDENCE_DIR` | `clips/evidence` | Evidence clip output directory |
 | `EVIDENCE_PRE_SECONDS` / `EVIDENCE_POST_SECONDS` | `5` / `5` | Video kept before/after an event |
-| `UPLOAD_DIR` / `MAX_UPLOAD_MB` | `uploads` / `2048` | Uploaded videos |
+| `UPLOAD_DIR` / `MAX_UPLOAD_MB` | `uploads` / `2048` | Uploaded videos and their size limit (also enforced by the web app, which reads it from `/api/v1/health`) |
+| `EVIDENCE_RETENTION_DAYS` | `14` | Evidence, violations, processed videos (`clips/processed`) and uploads older than this are deleted at startup and periodically; `0` keeps everything |
 | `MAX_CONCURRENT_SESSIONS` | `2` | Parallel live analysis sessions |
 | `LIVE_FRAME_STRIDE` | `3` | Analyse every Nth frame in live sessions (evidence clips keep every frame); use `1` on a fast GPU |
 | `PEEPING_RELATIVE_YAW` / `PEEPING_YAW_DEVIATION` | `true` / `30` | Peeping = head turned this many degrees away from the student's own baseline |

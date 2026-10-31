@@ -77,13 +77,19 @@ class SessionSlots:
         self._holders: set[str] = set()
 
     def try_acquire(self, holder: str) -> bool:
+        """Take a slot for ``holder``; False if the cap is reached or the ID is already held."""
         with self._lock:
+            # Not re-entrant: a second job with the same ID would release the first one's slot.
             if holder in self._holders:
-                return True
+                return False
             if len(self._holders) >= max(1, int(settings.MAX_CONCURRENT_SESSIONS)):
                 return False
             self._holders.add(holder)
             return True
+
+    def is_held(self, holder: str) -> bool:
+        with self._lock:
+            return holder in self._holders
 
     def release(self, holder: str) -> None:
         with self._lock:

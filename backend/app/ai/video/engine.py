@@ -8,6 +8,21 @@ from loguru import logger
 from app.ai.video.base import VideoSource
 from app.ai.video.frame import Frame
 
+_STREAM_SCHEMES = ("rtsp://", "rtmp://", "http://", "https://", "udp://", "tcp://")
+
+
+def _source_kind(source) -> Optional[str]:
+    """"file", "live" or None (unknown) from the capture source itself."""
+    if isinstance(source, int):
+        return "live"  # camera index
+    if isinstance(source, str):
+        if source.lower().startswith(_STREAM_SCHEMES):
+            return "live"
+        if source.isdigit():
+            return "live"
+        return "file"
+    return None
+
 
 class VideoEngine:
     """
@@ -63,8 +78,15 @@ class VideoEngine:
     def start(self) -> bool:
         """Open the source and start the capture thread."""
 
+        if self.running and self.thread is not None and self.thread.is_alive():
+            logger.warning(f"VideoEngine {self.source_id} already started; ignoring start()")
+            return True
+
         if not self.source.open():
             return False
+
+        if self.evidence_buffer is not None:
+            self.evidence_buffer.reopen()
 
         # Reset per-run state.
         self.frame_id = 0
@@ -86,8 +108,8 @@ class VideoEngine:
 
                 frame_count = float(cap.get(7))  # cv2.CAP_PROP_FRAME_COUNT
 
-                # A positive frame count identifies a finite video source
-                # for common OpenCV-backed file inputs.
+                # Fallback for unknown source types: a positive frame count
+                # suggests a finite video file.
                 self.is_video_file = (
                     frame_count > 0
                     and 1.0 < self.native_fps < 240.0
@@ -96,6 +118,12 @@ class VideoEngine:
                 self.is_video_file = False
             except Exception:
                 self.is_video_file = False
+
+        # The source itself (path vs camera index/stream URL) is more reliable
+        # than CAP_PROP_FRAME_COUNT, which some backends report for streams.
+        source_kind = _source_kind(getattr(self.source, "source", None))
+        if source_kind is not None:
+            self.is_video_file = source_kind == "file"
 
         # Use an epoch-like origin so timestamps remain compatible with
         # existing event/evidence code that expects Unix timestamps.

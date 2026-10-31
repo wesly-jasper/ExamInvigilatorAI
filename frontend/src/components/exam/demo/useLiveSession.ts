@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { analyzeMediaWithLiveSession } from "@/lib/api";
+import { analyzeMediaWithLiveSession, checkBackendHealth } from "@/lib/api";
 import type { AnalysisResult, LiveLogEvent, LiveStudent, UploadedMedia } from "@/types/exam";
-import { MAX_UPLOAD_BYTES, formatBytes } from "./format";
+import { DEFAULT_MAX_UPLOAD_BYTES, formatBytes } from "./format";
 
 export type DemoPhase = "upload" | "processing" | "results";
 
@@ -44,6 +44,20 @@ export function useLiveSession() {
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [mediaError, setMediaError] = useState("");
   const [pipelineError, setPipelineError] = useState("");
+  const [maxUploadBytes, setMaxUploadBytes] = useState(DEFAULT_MAX_UPLOAD_BYTES);
+
+  // Use the backend's real upload limit so oversized files are rejected before uploading.
+  useEffect(() => {
+    let cancelled = false;
+    void checkBackendHealth().then((health) => {
+      if (!cancelled && health.maxUploadMb && health.maxUploadMb > 0) {
+        setMaxUploadBytes(health.maxUploadMb * 1024 * 1024);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Revoke object URLs created for local files.
   useEffect(
@@ -63,25 +77,28 @@ export function useLiveSession() {
     [],
   );
 
-  const selectFile = useCallback((file?: File) => {
-    if (!file) return;
-    const validType = file.type === "video/mp4" || file.name.toLowerCase().endsWith(".mp4");
-    if (!validType || file.size > MAX_UPLOAD_BYTES) {
-      setMediaError(
-        "Choose an MP4 video up to 5 GB. The backend analyzes video, not still images.",
-      );
-      return;
-    }
-    setMediaError("");
-    setMedia({
-      id: crypto.randomUUID(),
-      name: file.name,
-      size: file.size,
-      type: "video",
-      url: URL.createObjectURL(file),
-      file,
-    });
-  }, []);
+  const selectFile = useCallback(
+    (file?: File) => {
+      if (!file) return;
+      const validType = file.type === "video/mp4" || file.name.toLowerCase().endsWith(".mp4");
+      if (!validType || file.size > maxUploadBytes) {
+        setMediaError(
+          `Choose an MP4 video up to ${formatBytes(maxUploadBytes)}. The backend analyzes video, not still images.`,
+        );
+        return;
+      }
+      setMediaError("");
+      setMedia({
+        id: crypto.randomUUID(),
+        name: file.name,
+        size: file.size,
+        type: "video",
+        url: URL.createObjectURL(file),
+        file,
+      });
+    },
+    [maxUploadBytes],
+  );
 
   const selectSample = useCallback((sample: UploadedMedia) => {
     setMedia(sample);
@@ -190,6 +207,7 @@ export function useLiveSession() {
     stats,
     result,
     pipelineError,
+    maxUploadBytes,
     sessionRunning: phase === "processing" && !pipelineError,
     selectFile,
     selectSample,
