@@ -59,6 +59,8 @@ LIVE_FEED_LIMIT = 100
 
 live_sessions: dict[str, dict] = {}
 live_lock = threading.Lock()
+# Evidence-finisher threads still running (joined on shutdown).
+_evidence_finishers: list[threading.Thread] = []
 
 
 def _get_live_session(session_id: str):
@@ -226,7 +228,52 @@ def _finish_evidence_in_background(threads: list[threading.Thread], buffer: Roll
         buffer.clear()
         app_logger.info(f"Evidence writers finished for session {session_id}")
 
-    threading.Thread(target=_run, name=f"evidence-finisher-{session_id[:16]}", daemon=True).start()
+    finisher = threading.Thread(target=_run, name=f"evidence-finisher-{session_id[:16]}", daemon=True)
+    with live_lock:
+        _evidence_finishers[:] = [t for t in _evidence_finishers if t.is_alive()]
+        _evidence_finishers.append(finisher)
+    finisher.start()
+
+
+def _finalize_processed_video(session_id: str, path: Path) -> None:
+    """Transcode the annotated mp4v recording to H.264 and mark it ready."""
+    try:
+        if _session_value(session_id, "processed_video_codec") == "mp4v":
+            if _transcode_to_h264(path):
+                _set_session(session_id, processed_video_codec="h264(ffmpeg)")
+            else:
+                app_logger.warning(
+                    f"Processed video for {session_id} stays mp4v (no ffmpeg or transcode failed); "
+                    "browsers may not play it, download it instead"
+                )
+        _set_session(session_id, processed_video_ready=path.exists() and path.stat().st_size > 0)
+    except Exception as e:
+        app_logger.warning(f"Could not finalize annotated video for {session_id}: {e}")
+
+
+def shutdown_live_sessions(timeout: float = 20.0) -> int:
+    """
+    Stop every running live session and wait (up to `timeout` seconds in total)
+    for workers and evidence writers, so recordings get finalized and open
+    incidents get their evidence written. Returns how many sessions were stopped.
+    """
+    with live_lock:
+        running = [s for s in live_sessions.values() if s.get("running")]
+        for sess in running:
+            sess["running"] = False
+            sess["state"] = "stopping"
+        workers = [s.get("thread") for s in live_sessions.values()]
+    deadline = time.monotonic() + timeout
+    for t in [w for w in workers if isinstance(w, threading.Thread)]:
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
+    with live_lock:
+        finishers = list(_evidence_finishers)
+    for t in finishers:
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
+    pending = [t.name for t in workers + finishers if isinstance(t, threading.Thread) and t.is_alive()]
+    if pending:
+        app_logger.warning(f"Shutdown timed out waiting for: {', '.join(pending)}")
+    return len(running)
 
 
 def _session_value(session_id: str, key: str):
@@ -782,11 +829,8 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
         if annotated_writer is not None:
             try:
                 annotated_writer.release()
-                if _session_value(session_id, "processed_video_codec") == "mp4v" and _transcode_to_h264(annotated_path):
-                    _set_session(session_id, processed_video_codec="h264(ffmpeg)")
-                _set_session(session_id, processed_video_ready=annotated_path.exists() and annotated_path.stat().st_size > 0)
             except Exception as e:
-                app_logger.warning(f"Could not finalize annotated video for {session_id}: {e}")
+                app_logger.warning(f"Could not close annotated video for {session_id}: {e}")
         if last_ts is not None:
             try:
                 # Close every open incident at the last processed frame.
@@ -805,15 +849,26 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
         evidence_buffer.mark_complete()
         _finish_evidence_in_background(evidence_threads, evidence_buffer, session_id)
         hub.close()
+        # Analysis is over: free the slot now, not after the (slow) transcode.
         session_slots.release(session_id)
         with live_lock:
             cur = live_sessions.get(session_id)
+            final_state = None
             if cur is not None:
-                state = cur.get("state")
-                if state != "error":
-                    stopped = state == "stopping" or not cur.get("running", True) or not started
-                    cur["state"] = "stopped" if stopped else "completed"
+                final_state = cur.get("state")
+                if final_state != "error":
+                    stopped = final_state == "stopping" or not cur.get("running", True) or not started
+                    final_state = "stopped" if stopped else "completed"
+                if annotated_writer is not None:
+                    # Clients keep polling until "completed", so the player waits for H.264.
+                    cur["state"] = "finalizing" if final_state == "completed" else final_state
                 cur["running"] = False
+        if annotated_writer is not None:
+            _finalize_processed_video(session_id, annotated_path)
+        with live_lock:
+            cur = live_sessions.get(session_id)
+            if cur is not None:
+                cur["state"] = final_state
                 cur["completed"] = True
                 cur["finished_at"] = time.monotonic()
 

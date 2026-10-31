@@ -20,3 +20,11 @@ async def lifespan(app: FastAPI):
     yield
 
     app_logger.info("Shutting down ExamInvigilatorAI...")
+    from app.api.v1.live import shutdown_live_sessions
+
+    try:
+        stopped = await asyncio.to_thread(shutdown_live_sessions)
+        if stopped:
+            app_logger.info(f"Stopped {stopped} live session(s) before shutdown")
+    except Exception as exc:
+        app_logger.warning(f"Live session shutdown failed: {exc}")
