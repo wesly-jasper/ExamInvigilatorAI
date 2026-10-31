@@ -9,7 +9,7 @@ from ultralytics import YOLO
 # --------------------------------------------------
 # Project paths
 # --------------------------------------------------
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = ROOT / "models" / "yolo26n-pose.pt"
 DEFAULT_VIDEO = ROOT / "sample_clips" / "clip5.mp4"
 

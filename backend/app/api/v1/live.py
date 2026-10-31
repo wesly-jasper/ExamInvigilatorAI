@@ -35,7 +35,7 @@ from app.ai.video.manager import VideoManager
 from app.ai.video.rolling_buffer import RollingOriginalBuffer
 from app.api.v1.live_overlay import count_active_violations
 from app.api.v1.video import resolve_video_path
-from app.config.settings import PROJECT_ROOT, settings
+from app.config.settings import PROJECT_ROOT, resolve_project_path, settings
 from app.core.logger import app_logger
 from app.core.validation import is_within, require_safe_id
 from app.services.evidence_manager import EvidenceManager, find_ffmpeg
@@ -54,7 +54,7 @@ from app.services.violation_service import violation_service
 router = APIRouter(prefix="/live", tags=["Live Exam"])
 
 SAMPLE_DIR = PROJECT_ROOT / "sample_clips"
-PROCESSED_DIR = PROJECT_ROOT / "clips" / "processed"
+PROCESSED_DIR = resolve_project_path(settings.PROCESSED_VIDEO_DIR)
 LIVE_FEED_LIMIT = 100
 
 live_sessions: dict[str, dict] = {}
