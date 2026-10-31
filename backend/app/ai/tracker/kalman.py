@@ -5,6 +5,9 @@ from app.ai.detector.models import BoundingBox
 from app.ai.tracker.base import MotionModel
 from app.ai.tracker.motion import MotionState
 
+# Smallest predicted box side (pixels).
+MIN_BOX_SIZE = 1.0
+
 
 class KalmanMotionModel(MotionModel):
     """
@@ -87,6 +90,10 @@ class KalmanMotionModel(MotionModel):
     def predict(self) -> BoundingBox:
 
         self.filter.predict()
+
+        # Shrinking velocity can drive width/height to zero or below; keep a real box.
+        self.filter.x[2, 0] = max(float(self.filter.x[2, 0]), MIN_BOX_SIZE)
+        self.filter.x[3, 0] = max(float(self.filter.x[3, 0]), MIN_BOX_SIZE)
 
         state = self.filter.x.flatten()
 

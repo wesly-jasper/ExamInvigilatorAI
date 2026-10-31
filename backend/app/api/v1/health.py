@@ -19,5 +19,6 @@ async def health():
             "status": "healthy",
             "service": "ExamInvigilatorAI Backend",
             "version": settings.APP_VERSION,
+            "max_upload_mb": int(settings.MAX_UPLOAD_MB),
         },
     )
