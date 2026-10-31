@@ -1,0 +1,10 @@
+# Normalise line endings to LF in the repo and in every checkout, so
+# Prettier/ESLint (endOfLine: lf) pass on Windows clones too.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.mp4 binary
+*.task binary
+*.pt binary
+*.zip binary

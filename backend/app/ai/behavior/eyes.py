@@ -3,14 +3,16 @@ Eyes/Iris perception - Phase 5 Foundation
 Uses MediaPipe face landmarks if available to extract eye/iris geometry.
 Does NOT claim gaze direction - that is separate (gaze.py).
 """
+import logging
 from typing import Optional, List
 
-import cv2
 import numpy as np
 
 from app.ai.behavior.schemas import EyesObservation
 from app.ai.detector.models import BoundingBox
 from app.ai.tracker.roi import ROI
+
+logger = logging.getLogger(__name__)
 
 
 class EyesAnalyzer:
@@ -18,15 +20,18 @@ class EyesAnalyzer:
     Extracts eye/iris landmarks and eye openness (EAR) where reliable.
     Requires face landmarks from FaceAnalyzer/MediaPipe.
 
-    MediaPipe Face Landmarker 468 includes:
-    - Left eye: landmarks 33, 133, 159, 145, 153, 154 etc
-    - Right eye: 362, 263, 386, 374, 380, 381
-    - Iris: 468-478 (when refine_landmarks=True)
+    MediaPipe Face Landmarker (478 = 468 mesh + 10 iris):
+    - EAR points (image-left eye): 33, 160, 158, 133, 153, 144
+    - EAR points (image-right eye): 362, 385, 387, 263, 373, 380
+    - Iris: 468-477
     """
 
     # MediaPipe eye landmark indices (from documentation)
     LEFT_EYE_INDICES = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
     RIGHT_EYE_INDICES = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
+    # EAR landmarks in p1..p6 order (corner, upper, upper, corner, lower, lower)
+    LEFT_EYE_EAR_INDICES = [33, 160, 158, 133, 153, 144]
+    RIGHT_EYE_EAR_INDICES = [362, 385, 387, 263, 373, 380]
     # Iris indices when refine_landmarks=True: left iris 468-472, right iris 473-477
     LEFT_IRIS_INDICES = [468, 469, 470, 471, 472]
     RIGHT_IRIS_INDICES = [473, 474, 475, 476, 477]
@@ -35,39 +40,31 @@ class EyesAnalyzer:
         self.model_name = "mediapipe_eyes (via Face Landmarker 468+10 iris)"
         # No separate model - uses face landmarks
 
-    def _eye_openness(self, eye_landmarks: List[tuple[float, float]]) -> Optional[float]:
+    @staticmethod
+    def _ear(points: List[tuple[float, float]]) -> Optional[float]:
         """
-        Calculate Eye Aspect Ratio (EAR) as openness metric.
-        EAR = (|p2-p6| + |p3-p5|) / (2*|p1-p4|)
-        Requires at least 6 landmarks for eye.
-        Returns 0-1, where 0 is closed, ~0.3 is open.
+        Standard Eye Aspect Ratio on 6 points ordered p1..p6:
+        EAR = (|p2-p6| + |p3-p5|) / (2 * |p1-p4|)
+        p1/p4 = eye corners, p2/p3 = upper lid, p6/p5 = lower lid (p2 above p6, p3 above p5).
+        Returns EAR normalized to 0-1 (raw EAR clipped to [0, 0.5] then /0.5):
+        open eyes ~0.5-0.7, closed < ~0.3.
         """
-        if eye_landmarks is None or len(eye_landmarks) < 6:
+        if points is None or len(points) != 6:
             return None
-        try:
-            # Use 6 points: p1 (outer corner), p4 (inner), p2/p6 (top/bottom)
-            # For MediaPipe 16-point eye, approximate with indices
-            # Simplified: use vertical/horizontal ratio
-            # For now, use first 6 points if available
-            p1 = np.array(eye_landmarks[0])
-            p4 = np.array(eye_landmarks[3])
-            p2 = np.array(eye_landmarks[1])
-            p6 = np.array(eye_landmarks[5])
-            p3 = np.array(eye_landmarks[2])
-            p5 = np.array(eye_landmarks[4])
+        p1, p2, p3, p4, p5, p6 = (np.asarray(p, dtype=np.float64) for p in points)
+        horiz = np.linalg.norm(p1 - p4)
+        if horiz <= 1e-9:
+            return None
+        ear = (np.linalg.norm(p2 - p6) + np.linalg.norm(p3 - p5)) / (2.0 * horiz)
+        return float(np.clip(ear, 0.0, 0.5) / 0.5)
 
-            # EAR calculation
-            vert1 = np.linalg.norm(p2 - p6)
-            vert2 = np.linalg.norm(p3 - p5)
-            horiz = np.linalg.norm(p1 - p4)
-            if horiz == 0:
-                return None
-            ear = (vert1 + vert2) / (2.0 * horiz)
-            # Clamp to 0-0.5 range typical
-            ear = float(np.clip(ear, 0.0, 0.5) / 0.5)  # normalize to 0-1
-            return ear
-        except Exception:
+    def _eye_openness_from_face(self, landmarks, indices, aspect_w: float, aspect_h: float) -> Optional[float]:
+        """EAR from full face landmarks; normalized coords are rescaled by the crop aspect ratio."""
+        try:
+            pts = [(landmarks[i][0] * aspect_w, landmarks[i][1] * aspect_h) for i in indices]
+        except (IndexError, TypeError):
             return None
+        return self._ear(pts)
 
     def analyze(
         self,
@@ -135,8 +132,17 @@ class EyesAnalyzer:
                 obs.left_eye_landmarks = left_eye_pts
                 obs.right_eye_landmarks = right_eye_pts
                 obs.iris_landmarks = (left_iris + right_iris) if iris_available else None
-                obs.left_eye_openness = self._eye_openness(left_eye_pts)
-                obs.right_eye_openness = self._eye_openness(right_eye_pts)
+                # Landmarks are normalized per-axis to the face crop; undo the aspect
+                # ratio so EAR (a vertical/horizontal ratio) is not distorted.
+                fb = getattr(face_observation, "bbox", None)
+                aspect_w = float(fb.width) if fb is not None and fb.width > 0 else 1.0
+                aspect_h = float(fb.height) if fb is not None and fb.height > 0 else 1.0
+                obs.left_eye_openness = self._eye_openness_from_face(
+                    landmarks, self.LEFT_EYE_EAR_INDICES, aspect_w, aspect_h
+                )
+                obs.right_eye_openness = self._eye_openness_from_face(
+                    landmarks, self.RIGHT_EYE_EAR_INDICES, aspect_w, aspect_h
+                )
                 obs.eye_openness_available = obs.left_eye_openness is not None
                 # Blink detection requires temporal history - not available in single frame
                 obs.blink_detected = None
@@ -148,7 +154,8 @@ class EyesAnalyzer:
 
             return obs
 
-        except Exception:
+        except Exception as e:
+            logger.warning("EyesAnalyzer failed for frame %s: %s", frame_id, e)
             obs.available = False
             obs.quality = 0.0
             return obs

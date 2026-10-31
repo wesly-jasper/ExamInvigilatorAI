@@ -1,19 +1,34 @@
+from functools import lru_cache
+from pathlib import Path
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# backend/app/config/settings.py -> parents[3] is the project root.
+PROJECT_ROOT: Path = Path(__file__).resolve().parents[3]
+
+
+def resolve_project_path(value: str | Path) -> Path:
+    """Resolve a configured path against the project root (never the CWD)."""
+    path = Path(value)
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 class Settings(BaseSettings):
     APP_NAME: str = "ExamInvigilatorAI"
     APP_VERSION: str = "1.0.0"
-    DEBUG: bool = True
+    DEBUG: bool = False
     DATABASE_PATH: str = "backend/data/invigilation.sqlite3"
+    LOG_DIR: str = "logs"
 
     YOLO_MODEL: str = "models/yolo26n-pose.pt"
+    # "cuda" falls back to "cpu" when CUDA is unavailable; use resolve_device().
     DEVICE: str = "cuda"
     CONFIDENCE_THRESHOLD: float = 0.20
     YOLO_IMAGE_SIZE: int = 1536
     YOLO_CONFIDENCE: float = 0.20
     YOLO_IOU: float = 0.65
+    # Only honoured on CUDA; use resolve_half().
     YOLO_HALF: bool = True
     YOLO_VERBOSE: bool = False
     YOLO_POSE: bool = True
@@ -23,22 +38,55 @@ class Settings(BaseSettings):
     DIAGNOSTIC_END_FRAME: int = 500
     DIAGNOSTIC_LOG_PATH: str = "backend/logs/tracking_diagnostic.log"
 
+    # Evidence
+    EVIDENCE_DIR: str = "clips/evidence"
     EVIDENCE_PRE_SECONDS: float = 5.0
     EVIDENCE_POST_SECONDS: float = 5.0
-
-    # Retain the latest 20 seconds of frames in the rolling buffer.
+    # Rolling buffer retention (frames are stored JPEG-encoded).
     EVIDENCE_BUFFER_SECONDS: float = 20.0
+    EVIDENCE_JPEG_QUALITY: int = 85
+    # Upper bound of event activity kept pinned for a single evidence clip.
+    MAX_EVENT_EVIDENCE_SECONDS: float = 30.0
+    EVIDENCE_RETENTION_DAYS: int = 14
+    EVIDENCE_WAIT_TIMEOUT_SECONDS: float = 120.0
+
+    # Sessions / uploads
+    MAX_CONCURRENT_SESSIONS: int = 2
+    MAX_SESSION_FRAMES: int = 100_000
+    SESSION_TTL_SECONDS: float = 600.0
+    MAX_UPLOAD_MB: int = 2048
+    UPLOAD_DIR: str = "uploads"
+
+    # Rule engine thresholds (single source of truth; seconds).
+    HANDS_OFF_YELLOW: float = 2.0
+    HANDS_OFF_RED: float = 3.0
+    PEEPING_YELLOW: float = 2.0
+    PEEPING_RED: float = 3.0
+    ITEM_EXCHANGE_YELLOW: float = 1.5
+    ITEM_EXCHANGE_RED: float = 2.0
 
     HEAD_YAW_THRESHOLD: float = 20.0
+    # Peeping is judged against each student's own normal head yaw, not the
+    # camera axis: with an angled classroom camera, students facing the board
+    # already show 25-45 deg of yaw. Set PEEPING_RELATIVE_YAW=false for the old
+    # absolute HEAD_YAW_THRESHOLD behaviour.
+    PEEPING_RELATIVE_YAW: bool = True
+    PEEPING_YAW_DEVIATION: float = 30.0
+    PEEPING_BASELINE_WARMUP_SECONDS: float = 1.5
     HEAD_OFFSET_THRESHOLD: float = 0.20
-    HEAD_TURN_DURATION_SECONDS: float = 2.0
+    # Legacy alias of PEEPING_YELLOW (kept in sync when not set explicitly).
+    HEAD_TURN_DURATION_SECONDS: float | None = None
     HEAD_TURN_UNKNOWN_GRACE_SECONDS: float = 0.5
 
-    WRIST_OUTSIDE_DURATION_SECONDS: float = 2.0
+    # Legacy alias of HANDS_OFF_YELLOW (kept in sync when not set explicitly).
+    WRIST_OUTSIDE_DURATION_SECONDS: float | None = None
     WRIST_CONFIDENCE_THRESHOLD: float = 0.30
 
+    # Desk calibration is opt-in: only loaded when this is set.
+    DESK_CALIBRATION_FILE: str | None = None
     DESK_CALIBRATION_WIDTH: int = 640
     DESK_CALIBRATION_HEIGHT: int = 480
+    # YELLOW/RED thresholds used when a calibrated desk polygon is applied.
     WRIST_OUTSIDE_WARNING_SECONDS: float = 5.0
     WRIST_OUTSIDE_CONFIRM_SECONDS: float = 10.0
 
@@ -46,6 +94,12 @@ class Settings(BaseSettings):
     MEDIAPIPE_MIN_DETECTION_CONFIDENCE: float = 0.5
     MEDIAPIPE_MIN_TRACKING_CONFIDENCE: float = 0.5
     MEDIAPIPE_FACE_CROP_PADDING: int = 20
+    MEDIAPIPE_HEAD_POSE_INTERVAL: int = 5
+    MEDIAPIPE_MAX_FACES_PER_FRAME: int = 8
+    # Width of the annotated live stream / replay video (source frames are downscaled).
+    ANNOTATED_MAX_WIDTH: int = 1280
+    # Live analysis runs on every Nth source frame (evidence clips keep all frames).
+    LIVE_FRAME_STRIDE: int = 3
 
     ORIENTATION_ENABLED: bool = True
     ORIENTATION_HISTORY_SIZE: int = 7
@@ -55,10 +109,54 @@ class Settings(BaseSettings):
     ORIENTATION_EYE_WEIGHT: float = 0.40
     ORIENTATION_EAR_WEIGHT: float = 0.25
 
+    # Comma-separated list of allowed CORS origins.
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # Absolute path: the project-root .env is read regardless of the CWD.
+        env_file=str(PROJECT_ROOT / ".env"),
+        env_file_encoding="utf-8",
         extra="ignore",
     )
 
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+    @model_validator(mode="after")
+    def _sync_legacy_aliases(self) -> "Settings":
+        # Legacy names alias the YELLOW thresholds. An explicitly configured
+        # legacy value wins so old .env files keep working.
+        if self.HEAD_TURN_DURATION_SECONDS is None:
+            self.HEAD_TURN_DURATION_SECONDS = self.PEEPING_YELLOW
+        else:
+            self.PEEPING_YELLOW = float(self.HEAD_TURN_DURATION_SECONDS)
+        if self.WRIST_OUTSIDE_DURATION_SECONDS is None:
+            self.WRIST_OUTSIDE_DURATION_SECONDS = self.HANDS_OFF_YELLOW
+        else:
+            self.HANDS_OFF_YELLOW = float(self.WRIST_OUTSIDE_DURATION_SECONDS)
+        return self
+
 
 settings = Settings()
+
+
+@lru_cache(maxsize=1)
+def resolve_device() -> str:
+    """Return settings.DEVICE, falling back to "cpu" when CUDA is unavailable."""
+    device = str(settings.DEVICE or "cpu").strip()
+    if device.lower().startswith("cuda") or device.isdigit():
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return "cpu"
+        except Exception:  # torch missing/broken -> CPU is the only safe choice
+            return "cpu"
+    return device
+
+
+def resolve_half() -> bool:
+    """FP16 inference is only valid on CUDA devices."""
+    device = resolve_device()
+    return bool(settings.YOLO_HALF) and device != "cpu" and device != "mps"

@@ -3,7 +3,6 @@ Phase 8 Tests - Violation & Event API
 24 required + integration + session + security
 """
 import sys
-sys.path.insert(0, r"D:\clg project\ExamInvigilationAI\backend")
 import json
 import time
 import shutil
@@ -218,7 +217,10 @@ def test_13_evidence_available():
     violation_service.register_event(ev, session_id="sess_avail")
     mgr = EvidenceManager(buf, base_output_dir=TMP_BASE, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_avail", wait_for_post=False)
-    assert pathlib.Path(meta["original_evidence_path"]).exists()
+    # original_evidence_path is relative to the evidence root, never absolute
+    rel = meta["original_evidence_path"]
+    assert rel == "sess_avail/ev_avail/original_evidence.mp4"
+    assert (TMP_BASE / rel).exists()
     r = client.get("/api/v1/violations/ev_avail/evidence")
     assert r.status_code == 200
     j = r.json()

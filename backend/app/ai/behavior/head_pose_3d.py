@@ -4,7 +4,7 @@ Head Pose 3D Estimation — MediaPipe Face Mesh + solvePnP
 Ported from exam_invigiliator_2/ai/head_pose.py into root project architecture.
 
 Provides true 3D head pose estimation (yaw, pitch, roll) using:
-1. MediaPipe Face Mesh (468 landmarks) for face detection
+1. MediaPipe Face Mesh (468 landmarks + 10 iris with refine_landmarks) for face detection
 2. cv2.solvePnP with 6 reference points for 3D pose estimation
 3. Euler angle extraction from rotation matrix
 
@@ -24,6 +24,8 @@ import cv2
 import numpy as np
 
 import logging
+
+from app.config.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -61,20 +63,58 @@ LANDMARK_IDS = {
 
 
 # ---------------------------------------------------------------------------
-# Generic 3D Facial Model Points (millimeters)
+# Generic 3D Facial Model Points (millimetres), CAMERA convention
 # ---------------------------------------------------------------------------
+# Axes match OpenCV's camera frame: +x = image right, +y = image DOWN,
+# +z = away from the camera. A face looking straight at the camera therefore
+# has rotation R = I (yaw = pitch = roll = 0). The nose tip is the origin and
+# is the point closest to the camera, so eyes/mouth/chin have z > 0.
+# (The classic y-up/z-towards-viewer model used previously made a frontal
+# face come out as a 180 deg rotation about x, i.e. pitch ~ +/-180.)
+# x-ordering follows the image: landmark 33 (the subject's right eye outer
+# corner) appears on the image-left, so it gets x < 0.
 
 MODEL_POINTS_3D = np.array(
     [
-        (0.0, 0.0, 0.0),          # Nose tip
-        (0.0, -63.6, -12.5),      # Chin
-        (-43.3, 32.7, -26.0),     # Left eye outer corner
-        (43.3, 32.7, -26.0),      # Right eye outer corner
-        (-28.9, -28.9, -24.1),    # Left mouth corner
-        (28.9, -28.9, -24.1),     # Right mouth corner
+        (0.0, 0.0, 0.0),          # Nose tip            (landmark 1)
+        (0.0, 63.6, 12.5),        # Chin                (landmark 199)
+        (-43.3, -32.7, 26.0),     # Eye outer corner, image-left  (landmark 33)
+        (43.3, -32.7, 26.0),      # Eye outer corner, image-right (landmark 263)
+        (-28.9, 28.9, 24.1),      # Mouth corner, image-left      (landmark 61)
+        (28.9, 28.9, 24.1),       # Mouth corner, image-right     (landmark 291)
     ],
     dtype=np.float64,
 )
+
+
+def euler_from_rotation_matrix(rotation_matrix: np.ndarray) -> Tuple[float, float, float]:
+    """
+    Decompose R = Rz(roll) @ Ry(theta_y) @ Rx(theta_x) (camera frame, y down)
+    and return (yaw, pitch, roll) in degrees with the project conventions:
+
+      yaw   > 0 : nose turned towards IMAGE-RIGHT (same sign as the keypoint
+                  yaw proxy, so yaw < -HEAD_YAW_THRESHOLD == "LEFT").
+                  A positive rotation about +y swings the nose (-z) towards
+                  image-left, hence yaw = -theta_y.
+      pitch > 0 : looking DOWN (positive rotation about +x moves the nose
+                  direction towards +y = image-down).
+      roll      : in-plane tilt, positive = clockwise in the image.
+    """
+    r = rotation_matrix
+    sy = float(np.hypot(r[0, 0], r[1, 0]))
+    if sy > 1e-6:
+        theta_x = np.arctan2(r[2, 1], r[2, 2])
+        theta_y = np.arctan2(-r[2, 0], sy)
+        theta_z = np.arctan2(r[1, 0], r[0, 0])
+    else:
+        theta_x = np.arctan2(-r[1, 2], r[1, 1])
+        theta_y = np.arctan2(-r[2, 0], sy)
+        theta_z = 0.0
+    return (
+        float(-np.degrees(theta_y)),
+        float(np.degrees(theta_x)),
+        float(np.degrees(theta_z)),
+    )
 
 
 class HeadPose3DEstimator:
@@ -83,7 +123,7 @@ class HeadPose3DEstimator:
 
     Provides true 3D yaw/pitch/roll in degrees.
     Each detection's bounding box is cropped to a face ROI,
-    MediaPipe extracts 468 landmarks, and solvePnP derives
+    MediaPipe extracts 478 landmarks, and solvePnP derives
     rotation angles from 6 reference points.
     """
 
@@ -109,7 +149,7 @@ class HeadPose3DEstimator:
             import mediapipe as mp
             self._mp_face_mesh = mp.solutions.face_mesh
             self._face_mesh = self._mp_face_mesh.FaceMesh(
-                static_image_mode=False,
+                static_image_mode=True,  # each call is a different person's crop; tracking mode would carry landmarks across people
                 max_num_faces=1,
                 refine_landmarks=True,
                 min_detection_confidence=min_detection_confidence,
@@ -117,7 +157,8 @@ class HeadPose3DEstimator:
             )
             self._available = True
             logger.info("HeadPose3DEstimator: MediaPipe Face Mesh initialized")
-        except ImportError:
+        except Exception as e:  # ImportError, or legacy mp.solutions API missing
+            logger.warning("HeadPose3DEstimator init failed: %s", e)
             self._face_mesh = None
             self._available = False
             logger.warning(
@@ -180,12 +221,8 @@ class HeadPose3DEstimator:
         dist_coeffs = self._dist_coeffs()
 
         # Solve PnP
-        success, rotation_vector, translation_vector = cv2.solvePnP(
-            MODEL_POINTS_3D,
-            image_points,
-            camera_matrix,
-            dist_coeffs,
-            flags=cv2.SOLVEPNP_ITERATIVE,
+        success, rotation_vector, translation_vector = self.solve_pose(
+            image_points, camera_matrix, dist_coeffs
         )
 
         if not success:
@@ -218,6 +255,36 @@ class HeadPose3DEstimator:
             translation_vector=translation_vector,
             direction=direction,
             confidence=confidence,
+        )
+
+    @staticmethod
+    def solve_pose(
+        image_points: np.ndarray,
+        camera_matrix: np.ndarray,
+        dist_coeffs: np.ndarray,
+    ) -> Tuple[bool, np.ndarray, np.ndarray]:
+        """
+        solvePnP seeded with a frontal pose in front of the camera. The seed
+        avoids the mirrored (face-behind-camera) solution the unseeded DLT
+        initialisation can return for 6 points.
+        """
+        focal = float(camera_matrix[0, 0])
+        rvec0 = np.zeros((3, 1), dtype=np.float64)
+        # Rough distance: inter-eye model width (86.6mm) vs observed pixel width.
+        eye_px = float(np.linalg.norm(image_points[3] - image_points[2])) or 1.0
+        z0 = focal * 86.6 / eye_px
+        cx, cy = float(camera_matrix[0, 2]), float(camera_matrix[1, 2])
+        nose = image_points[0]
+        tvec0 = np.array([[(nose[0] - cx) * z0 / focal], [(nose[1] - cy) * z0 / focal], [z0]], dtype=np.float64)
+        return cv2.solvePnP(
+            MODEL_POINTS_3D,
+            image_points,
+            camera_matrix,
+            dist_coeffs,
+            rvec0,
+            tvec0,
+            useExtrinsicGuess=True,
+            flags=cv2.SOLVEPNP_ITERATIVE,
         )
 
     def estimate_for_tracks(
@@ -395,8 +462,8 @@ class HeadPose3DEstimator:
         if self._face_mesh is not None:
             try:
                 self._face_mesh.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("FaceMesh close failed: %s", e)
             self._face_mesh = None
             self._available = False
             logger.info("HeadPose3DEstimator: MediaPipe resources released")
@@ -404,9 +471,9 @@ class HeadPose3DEstimator:
     def get_info(self) -> dict:
         return {
             "model_name": "mediapipe_face_mesh_solvepnp",
-            "method": "MediaPipe 468 landmarks + cv2.solvePnP",
+            "method": "MediaPipe Face Mesh 478 landmarks + cv2.solvePnP",
             "available": self._available,
-            "landmarks": 468,
+            "landmarks": 478,
             "pnp_points": 6,
         }
 
@@ -478,37 +545,8 @@ class HeadPose3DEstimator:
     def _rotation_matrix_to_euler(
         rotation_matrix: np.ndarray,
     ) -> Tuple[float, float, float]:
-        """
-        Convert rotation matrix to Euler angles.
-
-        Returns (yaw, pitch, roll) in degrees.
-        """
-        sy = np.sqrt(
-            rotation_matrix[0, 0] ** 2 + rotation_matrix[1, 0] ** 2
-        )
-
-        singular = sy < 1e-6
-
-        if not singular:
-            pitch = np.arctan2(
-                rotation_matrix[2, 1], rotation_matrix[2, 2]
-            )
-            yaw = np.arctan2(-rotation_matrix[2, 0], sy)
-            roll = np.arctan2(
-                rotation_matrix[1, 0], rotation_matrix[0, 0]
-            )
-        else:
-            pitch = np.arctan2(
-                -rotation_matrix[1, 2], rotation_matrix[1, 1]
-            )
-            yaw = np.arctan2(-rotation_matrix[2, 0], sy)
-            roll = 0.0
-
-        return (
-            float(np.degrees(yaw)),
-            float(np.degrees(pitch)),
-            float(np.degrees(roll)),
-        )
+        """Returns (yaw, pitch, roll) in degrees; see euler_from_rotation_matrix."""
+        return euler_from_rotation_matrix(rotation_matrix)
 
     @staticmethod
     def _classify_direction(yaw: float, pitch: float) -> str:
@@ -516,16 +554,13 @@ class HeadPose3DEstimator:
         Classify head direction from yaw/pitch angles.
 
         Uses HEAD_YAW_THRESHOLD from settings for LEFT/RIGHT,
-        and a pitch threshold for DOWN.
+        and HEAD_PITCH_DOWN_THRESHOLD (default 25 deg) for DOWN.
         """
-        try:
-            from app.config.settings import settings
-            yaw_threshold = getattr(settings, "HEAD_YAW_THRESHOLD", 20.0)
-        except Exception:
-            yaw_threshold = 20.0
+        yaw_threshold = float(getattr(settings, "HEAD_YAW_THRESHOLD", 20.0))
+        pitch_down = float(getattr(settings, "HEAD_PITCH_DOWN_THRESHOLD", 25.0))
 
-        # Check for looking down first (pitch > 25 degrees)
-        if pitch > 25.0:
+        # Looking down first (pitch > 0 = down, see euler_from_rotation_matrix)
+        if pitch > pitch_down:
             return "DOWN"
 
         if yaw < -yaw_threshold:

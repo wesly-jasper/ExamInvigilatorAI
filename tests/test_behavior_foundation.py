@@ -3,7 +3,6 @@ Tests for Behavioral Perception Foundation - Phase 5
 Covers ROI, schemas, face, eyes, gaze, body/hands/objects, fusion
 """
 import sys
-sys.path.insert(0, r"D:\clg project\ExamInvigilationAI\backend")
 import cv2
 import numpy as np
 from app.ai.detector.models import BoundingBox

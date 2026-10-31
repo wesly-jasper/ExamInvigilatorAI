@@ -6,6 +6,8 @@ from collections import deque, defaultdict
 from typing import Dict, List, Optional, Any
 import time
 
+from loguru import logger
+
 
 class TemporalHistory:
     """
@@ -58,8 +60,8 @@ class TemporalHistory:
             # For now, allow out-of-order but keep sorted by timestamp for get_since to work
             # We will append and then sort if needed, or just append and let duration check handle
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"TemporalHistory duplicate check failed: {exc}")
         # Ensure observation has timestamp/frame_id if possible
         config = self._get_config(signal)
         max_size = config["max_size"]

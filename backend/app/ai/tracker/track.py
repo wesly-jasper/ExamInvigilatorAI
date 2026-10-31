@@ -9,6 +9,10 @@ from app.ai.tracker.kalman import KalmanMotionModel
 class StudentTrack(Track):
     """
     Represents one tracked student.
+
+    Age accounting: ``statistics.age`` is incremented exactly once per frame,
+    in :meth:`predict` (called for every track every frame by TrackingManager).
+    ``update`` / ``miss`` only touch hits/misses.
     """
 
     def __init__(
@@ -37,66 +41,60 @@ class StudentTrack(Track):
             state=TrackState.TENTATIVE,
         )
 
-        # Configurable thresholds passed from TrackingManager (avoid hardcoding 3 in two places)
+        # Configurable thresholds passed from TrackingManager
         self.min_hits = min_hits
         self.lost_threshold = lost_threshold
         self.tentative_max_misses = tentative_max_misses
         self.tentative_lost_grace = tentative_lost_grace
+        self.last_detection = detection
+
+    def _sync_velocity(self) -> None:
+        """Copy the Kalman velocity estimate onto MotionState (pixels/frame)."""
+        try:
+            state = self.motion.motion_model.filter.x.flatten()
+            self.motion.velocity_x = float(state[4])
+            self.motion.velocity_y = float(state[5])
+            self.motion.velocity_w = float(state[6])
+            self.motion.velocity_h = float(state[7])
+        except (AttributeError, IndexError, TypeError):
+            pass
 
     def update(self, detection: Detection):
 
         self.motion.previous_bbox = self.motion.bbox
-
         self.motion.bbox = detection.bbox
-
-        self.motion.motion_model.update(
-            detection.bbox
-        )
+        self.motion.motion_model.update(detection.bbox)
+        self._sync_velocity()
+        self.motion.last_update = datetime.now()
 
         self.confidence = detection.confidence
+        self.last_detection = detection
         self.statistics.hits += 1
-        self.statistics.age += 1
         self.statistics.total_visible_frames += 1
         self.statistics.misses = 0
 
         self.last_seen = datetime.now()
 
-        prev_state_before = self.state
         # State transitions on successful match
         if self.state == TrackState.TENTATIVE and self.statistics.hits >= self.min_hits:
             self.state = TrackState.CONFIRMED
-        elif self.state == TrackState.LOST:
+        elif self.state in (TrackState.LOST, TrackState.TENTATIVE_LOST):
             self.state = TrackState.CONFIRMED
-        elif self.state == TrackState.TENTATIVE_LOST:
-            self.state = TrackState.CONFIRMED
-        # Phase 5: event-triggered head pose / behavior (not every frame, not every track)
-        # On CONFIRMED transition + periodic refresh; uses upper 40% bbox crop
-        # Real 6DRepNet weights needed; current stub uses MobileNet feature proxy
-        # Stores yaw/pitch/roll + confidence in pose_history (capped 10)
-        if self.state == TrackState.CONFIRMED and (prev_state_before == TrackState.TENTATIVE or prev_state_before == TrackState.LOST or prev_state_before == TrackState.TENTATIVE_LOST):
-            # Transition to CONFIRMED -> extract pose (stub) for identity tracking
-            pass  # manager._update_pose_features handles extraction; keep track logic clean
 
     def predict(self):
 
-        self.motion.predicted_bbox = (
-            self.motion.motion_model.predict()
-        )
-
+        self.motion.predicted_bbox = self.motion.motion_model.predict()
+        self._sync_velocity()
         self.statistics.age += 1
 
     def miss(self):
 
-        self.statistics.age += 1
-
         self.statistics.misses += 1
 
         # CONFIRMED -> LOST after lost_threshold consecutive misses (distinct from max_misses)
-        # e.g. lost_threshold=5 (~0.16s @30fps) gives brief occlusion grace before final removal at max_misses=30
         if self.state == TrackState.CONFIRMED and self.statistics.misses >= self.lost_threshold:
             self.state = TrackState.LOST
-        # TENTATIVE -> REMOVED or TENTATIVE_LOST: pure noise (hits==0) removed immediately at 3 misses,
-        # but tracks with >=1 hit get grace window (15 frames ~500ms) before REMOVED, allowing rejoin
+        # TENTATIVE -> REMOVED (pure noise, hits==0) or TENTATIVE_LOST (>=1 hit gets a grace window)
         elif self.state == TrackState.TENTATIVE and self.statistics.misses >= self.tentative_max_misses:
             if self.statistics.hits == 0:
                 self.state = TrackState.REMOVED

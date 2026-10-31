@@ -3,7 +3,6 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from app.ai.detector.models import BoundingBox
 from app.ai.tracker.motion import MotionState
 
 
@@ -17,21 +16,6 @@ class TrackState(Enum):
     LOST = "lost"
     REMOVED = "removed"
     TENTATIVE_LOST = "tentative_lost"
-
-
-@dataclass(slots=True)
-class HeadPose:
-    """
-    Head pose signal for Phase 5 - per-track, not Rule Engine decision.
-    Yaw: -90 (left) .. 90 (right), Pitch: -90 (down) .. 90 (up), Roll: -90..90
-    """
-
-    yaw: float = 0.0
-    pitch: float = 0.0
-    roll: float = 0.0
-    confidence: float = 0.0
-    frame_id: int = 0
-    timestamp: float = 0.0
 
 
 @dataclass(slots=True)
@@ -79,11 +63,14 @@ class Track:
         default_factory=list
     )
 
-    # Phase 5: head pose / behavior analysis (3D MediaPipe yaw/pitch/roll + keypoint fallback)
-    pose_history: list[HeadPose] = field(default_factory=list)
-    gaze_history: list[Any] = field(default_factory=list)
-    head_bbox_history: list[BoundingBox] = field(default_factory=list)
+    # Head pose history (newest last, capped by TrackingManager). Each entry is a dict:
+    # {yaw, pitch, roll, direction, confidence, frame_id, timestamp, source, ...}
+    # source is "keypoints" (YOLO keypoint geometry) or "mediapipe_3d" / "mediapipe_3d_cached".
+    pose_history: list[dict[str, Any]] = field(default_factory=list)
     last_pose_update_age: int = 0
+
+    # Most recent matched Detection (bbox + metadata["keypoints"]); set on every update.
+    last_detection: Any = None
 
     # Body orientation estimation (weighted keypoint fusion)
     orientation_history: list[Any] = field(default_factory=list)

@@ -3,7 +3,6 @@ Phase 7 Tests - Evidence Capture & Evidence Management
 22 required tests + real clip5 evidence test prep
 """
 import sys
-sys.path.insert(0, r"D:\clg project\ExamInvigilationAI\backend")
 import time
 import json
 import shutil
@@ -49,6 +48,27 @@ def make_event(event_id=None, student_id=1, rule_id="SUSPICIOUS_MOVEMENT", event
         end_frame=int(end*25),
         duration=float(end-start),
     )
+
+# Explicit pre/post window used by the interval tests below.
+PRE = POST = 2.0
+# Pixel tolerance: the rolling buffer stores frames JPEG-encoded and evidence
+# is re-encoded to H.264, so pixel values are close but not bit-exact.
+PIXEL_TOL = 4
+
+
+def make_mgr(buf, base_output_dir, **kwargs):
+    kwargs.setdefault("pre_seconds", PRE)
+    kwargs.setdefault("post_seconds", POST)
+    return EvidenceManager(buf, base_output_dir=base_output_dir, **kwargs)
+
+
+def video_path(base_dir, meta):
+    """original_evidence_path is relative to the evidence root (never absolute)."""
+    rel = meta["original_evidence_path"]
+    assert rel is not None
+    assert not pathlib.Path(rel).is_absolute(), rel
+    return pathlib.Path(base_dir) / rel
+
 
 TMP_BASE = pathlib.Path(tempfile.gettempdir()) / "phase7_tests"
 if TMP_BASE.exists():
@@ -129,7 +149,8 @@ def test_buffer_preserves_original():
     orig_val = int(fr2.image[0,0,0])
     buf2.add(fr2)
     fr2.image[0,0] = [99,99,99]
-    assert int(buf2.get_all()[0].image[0,0,0]) == orig_val
+    # Stored frame is an independent JPEG copy: unaffected by the mutation to 99
+    assert abs(int(buf2.get_all()[0].image[0,0,0]) - orig_val) <= PIXEL_TOL
 
 # 5. Buffer handles missing/non-contiguous frame IDs
 def test_buffer_non_contiguous():
@@ -153,18 +174,19 @@ def test_full_pre():
     ev = make_event(start=93.0, end=94.0)  # event at 93-94, evidence should be 91-96
     tmp = TMP_BASE / "pre_test"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=1.0)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=1.0)
     meta = mgr.create_evidence(ev, session_id="sess_pre", wait_for_post=False)
     # Need 2s pre -> actual_pre should be 2.0
     assert abs(meta["actual_pre_duration"] - 2.0) < 0.05, meta["actual_pre_duration"]
     # Also check frame count: evidence interval 91-96 =5s => ~125 frames, but buffer has 90-95 only
     # Wait our buffer 90-95, evidence_end 96 but buffer only to 95, so actual_post 1.0 not 2.0
     # For this test we only check pre
-    assert meta["requested_pre_duration"] == 2.0
+    assert meta["requested_pre_duration"] == PRE
     # Verify earliest evidence frame timestamp ~91.0
     assert meta["frame_count"] > 0
+    assert abs(meta["evidence_start"] - 91.0) < 1e-9
     # Verify video exists
-    assert pathlib.Path(meta["original_evidence_path"]).exists()
+    assert video_path(tmp, meta).exists()
     # Verify resolution preserved
     assert meta["width"] == 640 and meta["height"] == 480
 
@@ -177,7 +199,7 @@ def test_full_post():
     ev = make_event(start=93.0, end=94.0)  # evidence 91-96
     tmp = TMP_BASE / "post_test"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=1.0)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=1.0)
     # Ensure buffer has post frames up to 96
     # Fill up to 96
     # Actually base 90 +200*0.04=98, so yes
@@ -195,10 +217,10 @@ def test_startup_insufficient_pre():
     ev = make_event(start=100.5, end=101.0)  # event at 100.5, need pre from 98.5 but only have 100.0
     tmp = TMP_BASE / "startup_pre"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_startup", wait_for_post=False)
     # Requested 2.0, actual ~0.5 (from 100.0 to 100.5)
-    assert meta["requested_pre_duration"] == 2.0
+    assert meta["requested_pre_duration"] == PRE
     assert meta["actual_pre_duration"] < 1.0, meta["actual_pre_duration"]
     assert meta["actual_pre_duration"] >= 0.4
     # Metadata must record difference
@@ -212,9 +234,9 @@ def test_eov_insufficient_post():
     ev = make_event(start=101.0, end=101.8)  # need post to 103.8 but buffer only to 102
     tmp = TMP_BASE / "eov_post"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_eov", wait_for_post=False)
-    assert meta["requested_post_duration"] == 2.0
+    assert meta["requested_post_duration"] == POST
     # actual post = latest 102 - 101.8 = 0.2
     assert meta["actual_post_duration"] < 1.0, meta["actual_post_duration"]
     assert meta["actual_post_duration"] >= 0.0
@@ -227,7 +249,7 @@ def test_event_duration_preserved():
     ev = make_event(start=92.0, end=95.5)  # 3.5s event
     tmp = TMP_BASE / "duration"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_dur", wait_for_post=False)
     assert abs(meta["event_duration"] - 3.5) < 0.01, meta["event_duration"]
     # evidence duration = pre+event+post but if buffer full, actual duration = 2+3.5+2=7.5 or truncated
@@ -243,7 +265,7 @@ def test_interval_calc():
     ev = make_event(start=102.0, end=103.0)
     tmp = TMP_BASE / "interval"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_interval", wait_for_post=False)
     assert meta["evidence_start"] == 100.0, meta["evidence_start"]
     assert meta["evidence_end"] == 105.0, meta["evidence_end"]
@@ -259,12 +281,12 @@ def test_multiple_events():
     ev2 = make_event(event_id="ev2", start=104, end=105)
     tmp = TMP_BASE / "multi_ev"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     m1 = mgr.create_evidence(ev1, session_id="sess_multi")
     m2 = mgr.create_evidence(ev2, session_id="sess_multi")
     assert m1["event_id"] != m2["event_id"]
-    p1 = pathlib.Path(m1["original_evidence_path"])
-    p2 = pathlib.Path(m2["original_evidence_path"])
+    p1 = video_path(tmp, m1)
+    p2 = video_path(tmp, m2)
     assert p1.exists() and p2.exists()
     assert p1 != p2
     assert p1.parent != p2.parent  # different event_id dirs
@@ -281,12 +303,12 @@ def test_multiple_students():
     ev2 = make_event(event_id="stu2_ev", student_id=18, start=101, end=102)
     tmp = TMP_BASE / "multi_stu"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     m1 = mgr.create_evidence(ev1, session_id="sess_stu")
     m2 = mgr.create_evidence(ev2, session_id="sess_stu")
     assert m1["student_id"] == 12 and m2["student_id"] == 18
-    assert pathlib.Path(m1["original_evidence_path"]).exists()
-    assert pathlib.Path(m2["original_evidence_path"]).exists()
+    assert video_path(tmp, m1).exists()
+    assert video_path(tmp, m2).exists()
     # Separate by event_id, not just student_id, but still distinct
     assert m1["event_id"] != m2["event_id"]
 
@@ -300,11 +322,11 @@ def test_overlapping():
     ev2 = make_event(event_id="overlap2", student_id=12, start=102, end=104)
     tmp = TMP_BASE / "overlap"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     m1 = mgr.create_evidence(ev1, session_id="sess_overlap")
     m2 = mgr.create_evidence(ev2, session_id="sess_overlap")
-    p1 = pathlib.Path(m1["original_evidence_path"])
-    p2 = pathlib.Path(m2["original_evidence_path"])
+    p1 = video_path(tmp, m1)
+    p2 = video_path(tmp, m2)
     assert p1.exists() and p2.exists()
     assert p1 != p2
     # Ensure both metadata preserved and distinct
@@ -323,7 +345,7 @@ def test_metadata_event_info():
     ev = make_event(event_id="meta_ev", student_id=99, rule_id="SUSPICIOUS_MOVEMENT", event_type="SUSPICIOUS_MOVEMENT", start=101, end=102, confidence=0.77)
     tmp = TMP_BASE / "meta_info"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_meta", source_id="cam_test")
     assert meta["event_id"] == "meta_ev"
     assert meta["student_id"] == 99
@@ -344,18 +366,19 @@ def test_metadata_requested_vs_actual():
     ev = make_event(start=103, end=104)
     tmp = TMP_BASE / "meta_dur"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_meta_dur", wait_for_post=False)
     assert "requested_pre_duration" in meta and "actual_pre_duration" in meta
     assert "requested_post_duration" in meta and "actual_post_duration" in meta
-    assert meta["requested_pre_duration"] == 2.0 and meta["requested_post_duration"] == 2.0
-    assert meta["actual_pre_duration"] == 2.0 and meta["actual_post_duration"] == 2.0
+    assert meta["requested_pre_duration"] == PRE and meta["requested_post_duration"] == POST
+    assert meta["actual_pre_duration"] == PRE and meta["actual_post_duration"] == POST
+    assert meta["evidence_complete"] is True  # buffer already covers the full post window
     # Now startup case actual < requested
     buf2 = RollingOriginalBuffer(retention_seconds=3.0)
     for i in range(20):
         buf2.add(make_frame(i, 200+i*0.04))
     ev2 = make_event(start=200.2, end=200.5)
-    mgr2 = EvidenceManager(buf2, base_output_dir=tmp, wait_timeout_seconds=0.3)
+    mgr2 = make_mgr(buf2, tmp, wait_timeout_seconds=0.3)
     meta2 = mgr2.create_evidence(ev2, session_id="sess_meta_dur2", wait_for_post=False)
     assert meta2["actual_pre_duration"] < meta2["requested_pre_duration"]
 
@@ -368,11 +391,11 @@ def test_resolution():
     ev = make_event(start=101, end=101.5)
     tmp = TMP_BASE / "res"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_res", wait_for_post=False)
     assert meta["width"] == w and meta["height"] == h, meta
     # Verify actual video file resolution
-    cap = cv2.VideoCapture(meta["original_evidence_path"])
+    cap = cv2.VideoCapture(str(video_path(tmp, meta)))
     ret, frame = cap.read()
     assert ret
     assert frame.shape[1] == w and frame.shape[0] == h, f"{frame.shape} vs {w},{h}"
@@ -387,14 +410,15 @@ def test_fps():
     ev = make_event(start=101, end=102)
     tmp = TMP_BASE / "fps"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_fps", wait_for_post=False)
     assert abs(meta["fps"] - fps_in) < 1.0, meta["fps"]
     # Verify video FPS via cap
-    cap = cv2.VideoCapture(meta["original_evidence_path"])
+    cap = cv2.VideoCapture(str(video_path(tmp, meta)))
     fps_file = cap.get(cv2.CAP_PROP_FPS)
     cap.release()
     assert abs(fps_file - fps_in) < 2.0, fps_file
+    assert abs(meta["encoded_fps"] - fps_in) < 1e-6
 
 # 19. Frame count is reasonable (duration * fps)
 def test_frame_count_reasonable():
@@ -405,12 +429,14 @@ def test_frame_count_reasonable():
     ev = make_event(start=102, end=103)  # evidence 100-105 =5s => 125 frames
     tmp = TMP_BASE / "framecount"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_fc", wait_for_post=False)
     # 5s *25 =125 frames, allow +/-2 due to timestamp filtering
     assert 120 <= meta["frame_count"] <= 130, meta["frame_count"]
+    assert meta["source_frame_count"] == len(meta["frame_ids"])
+    assert 120 <= meta["source_frame_count"] <= 130, meta["source_frame_count"]
     # Also actual file frame count via cap
-    cap = cv2.VideoCapture(meta["original_evidence_path"])
+    cap = cv2.VideoCapture(str(video_path(tmp, meta)))
     cnt = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
     # Some backends return 0, so we check file duration via reading
@@ -425,7 +451,7 @@ def test_tmp_not_exposed():
     ev = make_event(event_id="tmp_test", start=101, end=102)
     tmp = TMP_BASE / "tmp_clean"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_tmp", wait_for_post=False)
     out_dir = tmp / "sess_tmp" / "tmp_test"
     assert (out_dir / "original_evidence.mp4").exists()
@@ -440,7 +466,7 @@ def test_failed_no_corrupt():
     ev = make_event(event_id="fail_test", start=100, end=101)
     tmp = TMP_BASE / "fail"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.3)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.3)
     meta = mgr.create_evidence(ev, session_id="sess_fail", wait_for_post=False)
     out_dir = tmp / "sess_fail" / "fail_test"
     # Should not leave corrupt mp4
@@ -468,10 +494,10 @@ def test_annotated_not_used():
     ev = make_event(start=100.5, end=100.6)
     tmp = TMP_BASE / "annotated"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=0.5)
     meta = mgr.create_evidence(ev, session_id="sess_annot", wait_for_post=False)
     # Read first frame from evidence video and check that it is not annotated (should be uniform 100, not have green rectangle)
-    cap = cv2.VideoCapture(meta["original_evidence_path"])
+    cap = cv2.VideoCapture(str(video_path(tmp, meta)))
     ret, frame = cap.read()
     cap.release()
     assert ret
@@ -482,7 +508,30 @@ def test_annotated_not_used():
     assert not (int(pixel[1]) > 200 and int(pixel[0]) < 50 and int(pixel[2]) < 50), f"annotated pixel found {pixel}"
     # Also check that stored buffer's first frame still uniform
     stored0 = buf.get_all()[0]
-    assert int(stored0.image[10,10,1]) == 100
+    assert abs(int(stored0.image[10,10,1]) - 100) <= PIXEL_TOL
+    # Evidence pixel itself is ~100 grey (H.264 re-encode tolerance)
+    assert all(abs(int(c) - 100) <= 2 * PIXEL_TOL for c in pixel), pixel
+
+# Default pre/post windows come from settings (EVIDENCE_PRE/POST_SECONDS)
+def test_default_windows_from_settings():
+    buf = RollingOriginalBuffer(retention_seconds=30.0)
+    for i in range(500):  # 20 s at 25 fps: 100..120
+        buf.add(make_frame(i, 100 + i * 0.04, w=64, h=48))
+    ev = make_event(start=108.0, end=109.0)
+    tmp = TMP_BASE / "defaults"
+    shutil.rmtree(tmp, ignore_errors=True)
+    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=0.5)
+    assert mgr.pre_seconds == settings.EVIDENCE_PRE_SECONDS
+    assert mgr.post_seconds == settings.EVIDENCE_POST_SECONDS
+    meta = mgr.create_evidence(ev, session_id="sess_defaults", wait_for_post=True)
+    assert meta["requested_pre_duration"] == settings.EVIDENCE_PRE_SECONDS
+    assert meta["requested_post_duration"] == settings.EVIDENCE_POST_SECONDS
+    assert meta["evidence_start"] == 108.0 - settings.EVIDENCE_PRE_SECONDS
+    assert meta["evidence_end"] == 109.0 + settings.EVIDENCE_POST_SECONDS
+    assert abs(meta["actual_pre_duration"] - settings.EVIDENCE_PRE_SECONDS) < 0.05
+    assert abs(meta["actual_post_duration"] - settings.EVIDENCE_POST_SECONDS) < 0.05
+    assert meta["evidence_complete"] is True
+    assert video_path(tmp, meta).exists()
 
 # Extra: wait_for_post logic (post-event waiting)
 def test_wait_for_post():
@@ -494,7 +543,7 @@ def test_wait_for_post():
     ev = make_event(start=101.0, end=101.5)
     tmp = TMP_BASE / "wait_post"
     shutil.rmtree(tmp, ignore_errors=True)
-    mgr = EvidenceManager(buf, base_output_dir=tmp, wait_timeout_seconds=1.0)
+    mgr = make_mgr(buf, tmp, wait_timeout_seconds=1.0)
     # In background, add post frames after 0.3s
     def add_later():
         time.sleep(0.3)
@@ -532,6 +581,7 @@ if __name__ == "__main__":
         test_tmp_not_exposed,
         test_failed_no_corrupt,
         test_annotated_not_used,
+        test_default_windows_from_settings,
         test_wait_for_post,
     ]
     for t in tests:
