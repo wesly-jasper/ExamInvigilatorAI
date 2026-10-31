@@ -25,7 +25,6 @@ class Settings(BaseSettings):
     YOLO_MODEL: str = "models/yolo26n-pose.pt"
     # "cuda" falls back to "cpu" when CUDA is unavailable; use resolve_device().
     DEVICE: str = "cuda"
-    CONFIDENCE_THRESHOLD: float = 0.20
     YOLO_IMAGE_SIZE: int = 1536
     # Inference size used instead when running on CPU (1536 on CPU is ~1 fps).
     YOLO_IMAGE_SIZE_CPU: int = 640
@@ -34,12 +33,12 @@ class Settings(BaseSettings):
     # Only honoured on CUDA; use resolve_half().
     YOLO_HALF: bool = True
     YOLO_VERBOSE: bool = False
-    YOLO_POSE: bool = True
 
     DIAGNOSTIC_MODE: bool = False
     DIAGNOSTIC_START_FRAME: int = 1
     DIAGNOSTIC_END_FRAME: int = 500
-    DIAGNOSTIC_LOG_PATH: str = "backend/logs/tracking_diagnostic.log"
+    # Defaults to <LOG_DIR>/tracking_diagnostic.log; see diagnostic_log_path().
+    DIAGNOSTIC_LOG_PATH: str | None = None
 
     # Evidence
     EVIDENCE_DIR: str = "clips/evidence"
@@ -115,6 +114,8 @@ class Settings(BaseSettings):
     # ReID device: "auto" follows DEVICE (OSNet on CUDA when torchreid + weights are
     # available, else colour histogram); "cpu" forces the colour histogram.
     REID_DEVICE: str = "auto"
+    # OSNet weights; unset = osnet_x0_25_msmt17.pt in backend/models/ or models/.
+    REID_WEIGHTS: str | None = None
     # Width of the annotated live stream / replay video (source frames are downscaled).
     ANNOTATED_MAX_WIDTH: int = 1280
     # Live analysis runs on every Nth source frame (evidence clips keep all frames).
@@ -128,8 +129,11 @@ class Settings(BaseSettings):
     ORIENTATION_EYE_WEIGHT: float = 0.40
     ORIENTATION_EAR_WEIGHT: float = 0.25
 
-    # Comma-separated list of allowed CORS origins.
-    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+    # Comma-separated list of allowed CORS origins (the dashboard runs on 8080).
+    CORS_ORIGINS: str = (
+        "http://localhost:8080,http://127.0.0.1:8080,"
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+    )
 
     model_config = SettingsConfigDict(
         # Absolute path: the project-root .env is read regardless of the CWD.
@@ -176,6 +180,13 @@ def resolve_device() -> str:
         except Exception:  # torch missing/broken -> CPU is the only safe choice
             return "cpu"
     return device
+
+
+def diagnostic_log_path() -> Path:
+    """Tracking diagnostic log file: DIAGNOSTIC_LOG_PATH, else inside LOG_DIR."""
+    if settings.DIAGNOSTIC_LOG_PATH:
+        return resolve_project_path(settings.DIAGNOSTIC_LOG_PATH)
+    return resolve_project_path(settings.LOG_DIR) / "tracking_diagnostic.log"
 
 
 def resolve_half() -> bool:
