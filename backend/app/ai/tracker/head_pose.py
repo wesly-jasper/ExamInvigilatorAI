@@ -92,6 +92,29 @@ def _extract_points(keypoints: KeypointsLike, confidences: Optional[np.ndarray])
     return None
 
 
+PROFILE_OFFSET = 0.5  # normalized offset reported for a near-profile turn (beyond the threshold)
+PROFILE_CONF_SCALE = 0.8
+
+
+def _classify_profile(nose, left_eye, right_eye, left_ear, right_ear, offset_threshold, is_valid):
+    """
+    Near-profile fallback when no eye or ear PAIR is visible: the nose plus one
+    side's eye and ear, with the other eye hidden. Nose towards IMAGE-LEFT exposes
+    the person's left eye/ear (COCO 1/3), so that side visible = LEFT, and the nose
+    must lie on the image-left of that eye (mirror for RIGHT).
+    """
+    left_side = is_valid(left_eye) and is_valid(left_ear) and not is_valid(right_eye)
+    right_side = is_valid(right_eye) and is_valid(right_ear) and not is_valid(left_eye)
+    if left_side and float(nose[0]) < float(left_eye[0]):
+        direction, sign, eye, ear = "LEFT", -1.0, left_eye, left_ear
+    elif right_side and float(nose[0]) > float(right_eye[0]):
+        direction, sign, eye, ear = "RIGHT", 1.0, right_eye, right_ear
+    else:
+        return "UNKNOWN", 0.0, 0.0
+    confidence = min(float(nose[2]), float(eye[2]), float(ear[2])) * PROFILE_CONF_SCALE
+    return direction, float(min(0.95, confidence)), sign * (offset_threshold + PROFILE_OFFSET)
+
+
 def _classify(
     keypoints: KeypointsLike,
     confidences: Optional[np.ndarray],
@@ -120,21 +143,24 @@ def _classify(
         pairs.append((left_ear, right_ear))
 
     inter_dist = mid_x = base_conf = None
+    pair_scale = 1.0
     for a, b in pairs:  # eyes preferred, ears as fallback (incl. degenerate eye distance)
         d = math.hypot(a[0] - b[0], a[1] - b[1])
         if d >= 1e-6:
             inter_dist = d
             mid_x = (a[0] + b[0]) / 2.0
             base_conf = min(float(nose[2]), float(a[2]), float(b[2]))
+            # Ears are ~2x further apart than eyes; rescale to the inter-eye scale.
+            pair_scale = 2.0 if a is left_ear else 1.0
             break
     if inter_dist is None:
-        return "UNKNOWN", 0.0, 0.0
+        return _classify_profile(nose, left_eye, right_eye, left_ear, right_ear, offset_threshold, is_valid)
 
     ear_gap = 0.0
     if left_ear is not None and right_ear is not None:
         ear_gap = abs(float(left_ear[2]) - float(right_ear[2]))
 
-    normalized = (float(nose[0]) - float(mid_x)) / float(inter_dist)
+    normalized = pair_scale * (float(nose[0]) - float(mid_x)) / float(inter_dist)
     if normalized < -offset_threshold:
         direction = "LEFT"
     elif normalized > offset_threshold:

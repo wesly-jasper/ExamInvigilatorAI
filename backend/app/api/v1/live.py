@@ -39,7 +39,7 @@ from app.config.settings import PROJECT_ROOT, settings
 from app.core.logger import app_logger
 from app.core.validation import is_within, require_safe_id
 from app.services.evidence_manager import EvidenceManager, find_ffmpeg
-from app.services.rule_engine import EventStatus, RuleEngine, get_event_interval
+from app.services.rule_engine import ConfirmationGapTracker, EventStatus, RuleEngine, get_event_interval
 from app.services.runtime import (
     FrameHub,
     clamp_max_frames,
@@ -282,14 +282,43 @@ def _head_from_track(t, frame_id: int, head_estimator: HeadPoseEstimator):
     return head_dir, yaw, pitch, roll, conf, detected, pose_dict
 
 
-def _wrists_from_track(t):
+def _current_keypoints(t, frame_id: int):
+    """(detection, keypoints) when the track was matched in THIS frame, else (None, None)."""
     det = getattr(t, "last_detection", None)
-    kpts = det.metadata.get("keypoints") if det is not None and getattr(det, "metadata", None) else None
+    if det is None or det.frame_id != frame_id or not getattr(det, "metadata", None):
+        return None, None
+    return det, det.metadata.get("keypoints")
+
+
+def _wrists_from_track(t, frame_id: int):
+    _, kpts = _current_keypoints(t, frame_id)
     if kpts is None or len(kpts) < 11:
         return None, None
     lw = (float(kpts[9][0]), float(kpts[9][1]), float(kpts[9][2]))
     rw = (float(kpts[10][0]), float(kpts[10][1]), float(kpts[10][2]))
     return lw, rw
+
+
+def _wrist_region(t, frame_id: int):
+    """
+    Box a seated student's wrists normally stay in: the shoulder span widened by
+    WRIST_REACH_MARGIN shoulder-widths on each side, open upwards (raised hands are
+    fine) and down to just below the person box. The raw pose bbox always contains
+    the wrists and the Kalman bbox only lags, so neither can say "reaching out".
+    None (wrist status UNKNOWN) when the shoulders are not visible.
+    """
+    det, kpts = _current_keypoints(t, frame_id)
+    if kpts is None or len(kpts) < 7:
+        return None
+    ls, rs = kpts[5], kpts[6]
+    if min(float(ls[2]), float(rs[2])) < settings.WRIST_CONFIDENCE_THRESHOLD:
+        return None
+    left_x, right_x = sorted((float(ls[0]), float(rs[0])))
+    box_w = float(det.bbox.x2 - det.bbox.x1)
+    # Side-on students have a tiny projected shoulder span; keep a sane minimum.
+    shoulder_w = max(right_x - left_x, 0.5 * box_w, 1.0)
+    margin = settings.WRIST_REACH_MARGIN * shoulder_w
+    return (left_x - margin, 0.0, right_x + margin, float(det.bbox.y2) + shoulder_w)
 
 
 def _draw_hud(disp, students: list[dict], frame_id: int, fps_val: float, scale: float = 1.0):
@@ -430,6 +459,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
 
     prev_centers: dict[int, tuple[float, float, float]] = {}
     known_track_ids: set[int] = set()
+    confirmation_gaps = ConfirmationGapTracker(settings.RULE_GAP_RESET_SECONDS)
     pinned_event_ids: set[str] = set()
     event_snapshots: dict[str, dict] = {}
     evidence_threads: list[threading.Thread] = []
@@ -545,6 +575,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                 handle_events(rule_engine.remove_student(removed_id, end_time=frame_ts, end_frame=frame_id))
                 prev_centers.pop(removed_id, None)
                 temporal.clear_student(removed_id)
+                confirmation_gaps.forget(removed_id)
             known_track_ids = current_ids
 
             student_boxes = {}
@@ -568,7 +599,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                 try:
                     bb = t.motion.bbox
                     head = _head_from_track(t, frame_id, head_estimator)
-                    lw_kpt, rw_kpt = _wrists_from_track(t)
+                    lw_kpt, rw_kpt = _wrists_from_track(t, frame_id)
                     head_dir, head_yaw, head_pitch, head_roll, head_conf, head_detected, _ = head
                     vx, vy = float(t.motion.velocity_x), float(t.motion.velocity_y)
                     beh_obs = fusion.fuse(
@@ -591,6 +622,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                     beh_state = fusion.create_behavior_state(
                         student_id=int(t.track_id), frame_id=frame_id, timestamp=frame_ts,
                         behavior_obs=beh_obs, movement_features={}, track_bbox=bb,
+                        wrist_region=_wrist_region(t, frame_id),
                     )
                 except Exception as e:
                     app_logger.warning(f"Behavior fusion failed for track {getattr(t, 'track_id', '?')}: {e}")
@@ -622,7 +654,13 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                         velocity_x=vx, velocity_y=vy, frame_id=frame_id, timestamp=frame_ts,
                     ), timestamp=frame_ts)
 
-                    if state_name == "confirmed":
+                    if state_name != "confirmed":
+                        confirmation_gaps.unconfirmed(track_id, frame_ts)
+                    else:
+                        reset_at = confirmation_gaps.confirmed(track_id, frame_ts, frame_id)
+                        if reset_at is not None:
+                            # Back after an occlusion: the gap must not count as rule time.
+                            handle_events(rule_engine.reset_student(track_id, end_time=reset_at[0], end_frame=reset_at[1]))
                         try:
                             events = rule_engine.evaluate(
                                 beh_state, timestamp=frame_ts, frame_id=frame_id,

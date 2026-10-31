@@ -40,6 +40,7 @@ def list_violations(
     end_time: Optional[float] = Query(None, description="Filter events overlapping end_time"),
     limit: int = Query(50, ge=0, le=1000, description="Pagination limit"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
+    include_warnings: bool = Query(False, description="Also list YELLOW-only warnings"),
 ):
     if session_id is not None:
         require_safe_id(session_id, "session_id")
@@ -55,6 +56,7 @@ def list_violations(
             end_time=end_time,
             limit=limit,
             offset=offset,
+            include_warnings=include_warnings,
         )
         total = violation_service.count_events(
             student_id=student_id,
@@ -65,6 +67,7 @@ def list_violations(
             session_id=session_id,
             start_time=start_time,
             end_time=end_time,
+            include_warnings=include_warnings,
         )
         violations = []
         for item in items:

@@ -117,6 +117,26 @@ def euler_from_rotation_matrix(rotation_matrix: np.ndarray) -> Tuple[float, floa
     )
 
 
+# COCO-17 indices: nose, left eye, right eye, left ear, right ear
+_HEAD_KPT_IDS = (0, 1, 2, 3, 4)
+_HEAD_KPT_MIN_CONF = 0.3
+
+
+def head_keypoints(keypoints: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """(N, 2) array of the visible nose/eye/ear points, or None."""
+    if keypoints is None:
+        return None
+    kpts = np.asarray(keypoints, dtype=np.float64)
+    if kpts.ndim != 2 or kpts.shape[0] < 5 or kpts.shape[1] < 2:
+        return None
+    head = kpts[list(_HEAD_KPT_IDS)]
+    if head.shape[1] >= 3:
+        head = head[head[:, 2] >= _HEAD_KPT_MIN_CONF]
+    head = head[:, :2]
+    head = head[np.all(np.isfinite(head), axis=1) & np.any(head > 0, axis=1)]
+    return head if len(head) else None
+
+
 class HeadPose3DEstimator:
     """
     MediaPipe Face Mesh + solvePnP based head pose estimator.
@@ -180,6 +200,7 @@ class HeadPose3DEstimator:
         self,
         frame: np.ndarray,
         bbox: Tuple[int, int, int, int],
+        keypoints: Optional[np.ndarray] = None,
     ) -> Optional[HeadPose3DResult]:
         """
         Estimate head pose for a single tracked person.
@@ -190,6 +211,8 @@ class HeadPose3DEstimator:
             Full original frame (BGR).
         bbox
             Person bounding box as (x1, y1, x2, y2).
+        keypoints
+            Optional COCO-17 keypoints (x, y, conf) used to centre the head crop.
 
         Returns
         -------
@@ -198,8 +221,8 @@ class HeadPose3DEstimator:
         if not self._available or self._face_mesh is None:
             return None
 
-        # Crop face ROI from person bbox
-        roi, offset = self._crop_face(frame, bbox)
+        # Crop the head region (not the whole person box)
+        roi, offset = self._crop_face(frame, bbox, keypoints)
         if roi.size == 0:
             return None
 
@@ -213,30 +236,19 @@ class HeadPose3DEstimator:
         face_landmarks = results.multi_face_landmarks[0]
         roi_h, roi_w = roi.shape[:2]
 
-        # Extract 2D image points from landmarks
+        # 2D image points in full-frame coordinates
         image_points = self._extract_image_points(face_landmarks, roi_w, roi_h)
+        image_points[:, 0] += offset[0]
+        image_points[:, 1] += offset[1]
 
-        # Camera intrinsic matrix (approximate)
-        camera_matrix = self._camera_matrix(roi_w, roi_h)
-        dist_coeffs = self._dist_coeffs()
-
-        # Solve PnP
-        success, rotation_vector, translation_vector = self.solve_pose(
-            image_points, camera_matrix, dist_coeffs
-        )
-
-        if not success:
+        frame_h, frame_w = frame.shape[:2]
+        pose = self.pose_from_image_points(image_points, frame_w, frame_h)
+        if pose is None:
             return None
-
-        # Convert rotation vector to matrix, then to Euler angles
-        rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
-        yaw, pitch, roll = self._rotation_matrix_to_euler(rotation_matrix)
+        yaw, pitch, roll, rotation_vector, translation_vector = pose
 
         # Nose point in original frame coordinates
-        nose = (
-            int(image_points[0][0] + offset[0]),
-            int(image_points[0][1] + offset[1]),
-        )
+        nose = (int(image_points[0][0]), int(image_points[0][1]))
 
         # Derive direction from yaw
         direction = self._classify_direction(yaw, pitch)
@@ -256,6 +268,29 @@ class HeadPose3DEstimator:
             direction=direction,
             confidence=confidence,
         )
+
+    @classmethod
+    def pose_from_image_points(
+        cls,
+        image_points: np.ndarray,
+        frame_width: int,
+        frame_height: int,
+    ) -> Optional[Tuple[float, float, float, np.ndarray, np.ndarray]]:
+        """
+        (yaw, pitch, roll, rvec, tvec) from the 6 PnP points given in FULL-FRAME
+        pixel coordinates. The intrinsics are built from the full frame so the
+        principal point is the real image centre; a crop-centred principal
+        point made a face near the top of a person crop read as ~20 deg "down".
+        """
+        camera_matrix = cls._camera_matrix(frame_width, frame_height)
+        success, rotation_vector, translation_vector = cls.solve_pose(
+            image_points, camera_matrix, cls._dist_coeffs()
+        )
+        if not success:
+            return None
+        rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
+        yaw, pitch, roll = cls._rotation_matrix_to_euler(rotation_matrix)
+        return yaw, pitch, roll, rotation_vector, translation_vector
 
     @staticmethod
     def solve_pose(
@@ -491,23 +526,40 @@ class HeadPose3DEstimator:
         self,
         frame: np.ndarray,
         bbox: Tuple[int, int, int, int],
+        keypoints: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Tuple[int, int]]:
         """
-        Crop face ROI from person bounding box with padding.
+        Crop a square head ROI with padding.
+
+        Centred on the visible nose/eye/ear keypoints when there are at least
+        two; otherwise the top square of the person box (seated students are
+        upper-body boxes, so the head sits within the top bbox-width).
 
         Returns (roi_image, (offset_x, offset_y)).
         """
-        x1, y1, x2, y2 = bbox
         h, w = frame.shape[:2]
+        x1, y1, x2, y2 = (int(v) for v in bbox)
+        box_w = max(1, x2 - x1)
         pad = self._padding
 
-        x1 = max(0, x1 - pad)
-        y1 = max(0, y1 - pad)
-        x2 = min(w, x2 + pad)
-        y2 = min(h, y2 + pad)
+        head = head_keypoints(keypoints)
+        if head is not None and len(head) >= 2:
+            cx, cy = head.mean(axis=0)
+            spread = float(max(np.ptp(head[:, 0]), np.ptp(head[:, 1]), 1.0))
+            side = max(2.5 * spread, 0.3 * box_w, 32.0)
+            cy += 0.15 * side  # face landmarks sit below the eye/ear line
+            cx1, cy1 = cx - side / 2, cy - side / 2
+            cx2, cy2 = cx + side / 2, cy + side / 2
+        else:
+            cx1, cy1, cx2, cy2 = x1, y1, x2, y1 + min(box_w, max(1, y2 - y1))
 
-        roi = frame[y1:y2, x1:x2]
-        return roi, (x1, y1)
+        rx1 = max(0, int(cx1) - pad)
+        ry1 = max(0, int(cy1) - pad)
+        rx2 = min(w, int(cx2) + pad)
+        ry2 = min(h, int(cy2) + pad)
+
+        roi = frame[ry1:ry2, rx1:rx2]
+        return roi, (rx1, ry1)
 
     @staticmethod
     def _camera_matrix(width: int, height: int) -> np.ndarray:
@@ -553,21 +605,20 @@ class HeadPose3DEstimator:
         """
         Classify head direction from yaw/pitch angles.
 
-        Uses HEAD_YAW_THRESHOLD from settings for LEFT/RIGHT,
-        and HEAD_PITCH_DOWN_THRESHOLD (default 25 deg) for DOWN.
+        Uses HEAD_YAW_THRESHOLD for LEFT/RIGHT and HEAD_PITCH_DOWN_THRESHOLD
+        for DOWN. A sideways turn wins over looking down, so a student writing
+        (head down) who turns towards a neighbour is still LEFT/RIGHT.
         """
-        yaw_threshold = float(getattr(settings, "HEAD_YAW_THRESHOLD", 20.0))
-        pitch_down = float(getattr(settings, "HEAD_PITCH_DOWN_THRESHOLD", 25.0))
-
-        # Looking down first (pitch > 0 = down, see euler_from_rotation_matrix)
-        if pitch > pitch_down:
-            return "DOWN"
+        yaw_threshold = float(settings.HEAD_YAW_THRESHOLD)
+        pitch_down = float(settings.HEAD_PITCH_DOWN_THRESHOLD)
 
         if yaw < -yaw_threshold:
             return "LEFT"
-        elif yaw > yaw_threshold:
+        if yaw > yaw_threshold:
             return "RIGHT"
-
+        # pitch > 0 = down, see euler_from_rotation_matrix
+        if pitch > pitch_down:
+            return "DOWN"
         return "CENTER"
 
     @staticmethod
