@@ -15,7 +15,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         process_time = (time.perf_counter() - start_time) * 1000
 
         app_logger.info(
-            f"{request.client.host} | "
+            f"{request.client.host if request.client else '-'} | "
             f"{request.method} | "
             f"{request.url.path} | "
             f"{response.status_code} | "

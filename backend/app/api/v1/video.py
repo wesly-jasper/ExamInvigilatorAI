@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from app.config.settings import PROJECT_ROOT, resolve_project_path, settings
 from app.core.logger import app_logger
-from app.core.validation import is_within, require_safe_id
+from app.core.validation import is_within, require_safe_id, to_safe_id
 
 router = APIRouter(prefix="/video", tags=["Video"])
 
@@ -43,6 +43,13 @@ def resolve_video_path(video_id: str) -> Optional[Path]:
         candidate = base / f"{video_id}.mp4"
         if candidate.is_file() and is_within(candidate, base):
             return candidate.resolve()
+    # Files whose names are not safe IDs (spaces, dots...) are listed under a sanitized ID.
+    for base in _video_dirs():
+        if not base.is_dir():
+            continue
+        for candidate in sorted(base.glob("*.mp4")):
+            if to_safe_id(candidate.stem) == video_id and candidate.is_file() and is_within(candidate, base):
+                return candidate.resolve()
     return None
 
 
@@ -59,7 +66,7 @@ def _sample_entry(path: Path, display_name: Optional[str] = None) -> SampleVideo
     except OSError as exc:
         app_logger.warning(f"Could not stat {path}: {exc}")
         size_mb = None
-    return SampleVideo(id=path.stem, name=display_name or path.name, path=_relative_display_path(path), size_mb=size_mb, exists=True)
+    return SampleVideo(id=to_safe_id(path.stem), name=display_name or path.name, path=_relative_display_path(path), size_mb=size_mb, exists=True)
 
 
 @router.get("/samples", response_model=list[SampleVideo], summary="List available sample and uploaded videos")

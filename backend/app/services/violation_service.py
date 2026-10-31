@@ -21,7 +21,7 @@ from typing import Dict, List, Optional
 
 from loguru import logger
 
-from app.config.settings import resolve_project_path, settings
+from app.config.settings import PROJECT_ROOT, resolve_project_path, settings
 from app.core.validation import is_safe_id
 from app.services.rule_engine import EventStatus, MalpracticeEvent, Severity, get_event_interval
 
@@ -64,6 +64,7 @@ class ViolationService:
         base_evidence_dir: str | Path | None = None,
         database_path: str | Path | None = None,
         close_stale_events: bool = True,
+        media_dirs: Optional[List[str | Path]] = None,
     ):
         self._lock = threading.RLock()
         # event_id -> {"event": MalpracticeEvent, "session_id": str, "registered_at": float}
@@ -75,6 +76,13 @@ class ViolationService:
         self._evidence_index_time = 0.0
         self._last_cleanup = 0.0
         self._cleanup_lock = threading.Lock()
+        # Directories of generated/uploaded videos that retention also prunes.
+        # Tests never touch the real ones unless they pass their own.
+        if media_dirs is None:
+            media_dirs = [] if os.environ.get(TESTING_ENV) == "1" else [
+                PROJECT_ROOT / "clips" / "processed", resolve_project_path(settings.UPLOAD_DIR),
+            ]
+        self.media_dirs = [Path(p) for p in media_dirs]
         self._initialize_database()
         self._load_persisted_events(close_stale_events)
 
@@ -507,10 +515,10 @@ class ViolationService:
     # Retention
     # ------------------------------------------------------------------
     def cleanup_old_evidence(self, retention_days: float | None = None, now: float | None = None) -> dict:
-        """Delete evidence dirs and evidence rows older than the retention window."""
+        """Delete evidence, violations, processed videos and uploads older than the retention window."""
         days = float(settings.EVIDENCE_RETENTION_DAYS if retention_days is None else retention_days)
         if days <= 0:
-            return {"rows": 0, "dirs": 0}
+            return {"rows": 0, "dirs": 0, "violations": 0, "media_files": 0}
         cutoff = (time.time() if now is None else float(now)) - days * 86400.0
         base = self.base_dir.resolve()
         removed_dirs = 0
@@ -535,6 +543,16 @@ class ViolationService:
                     if is_safe_id(row["session_id"]) and is_safe_id(row["event_id"]):
                         remove_dir(base / row["session_id"] / row["event_id"])
                 connection.execute("DELETE FROM evidence WHERE CAST(created_at AS REAL) < ?", (cutoff,))
+                old_violations = [
+                    r["event_id"] for r in connection.execute(
+                        "SELECT event_id FROM violations WHERE registered_at < ?", (cutoff,)
+                    ).fetchall()
+                ]
+                # Evidence rows and reviews of these violations go with them (ON DELETE CASCADE).
+                connection.execute("DELETE FROM violations WHERE registered_at < ?", (cutoff,))
+            with self._lock:
+                for event_id in old_violations:
+                    self._events.pop(event_id, None)
             # Unregistered/orphan evidence directories, by modification time.
             try:
                 session_dirs = [p for p in base.iterdir() if p.is_dir()] if base.is_dir() else []
@@ -552,11 +570,30 @@ class ViolationService:
                         session_dir.rmdir()
                 except OSError as exc:
                     logger.warning(f"Evidence cleanup skipped {session_dir}: {exc}")
+            removed_media = self._cleanup_media_files(cutoff)
             self._last_cleanup = time.monotonic()
             self._evidence_index_time = 0.0
-        if rows or removed_dirs:
-            logger.info(f"Evidence retention: removed {len(rows)} row(s), {removed_dirs} dir(s) older than {days:g} days")
-        return {"rows": len(rows), "dirs": removed_dirs}
+        if rows or removed_dirs or old_violations or removed_media:
+            logger.info(
+                f"Retention: removed {len(rows)} evidence row(s), {removed_dirs} dir(s), "
+                f"{len(old_violations)} violation(s), {removed_media} video file(s) older than {days:g} days"
+            )
+        return {"rows": len(rows), "dirs": removed_dirs, "violations": len(old_violations), "media_files": removed_media}
+
+    def _cleanup_media_files(self, cutoff: float) -> int:
+        """Delete .mp4 files directly inside the media dirs last modified before ``cutoff``."""
+        removed = 0
+        for directory in self.media_dirs:
+            if not directory.is_dir():
+                continue
+            for path in directory.glob("*.mp4"):
+                try:
+                    if path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                        removed += 1
+                except OSError as exc:
+                    logger.warning(f"Could not delete old video {path}: {exc}")
+        return removed
 
     def schedule_cleanup(self) -> bool:
         """Run cleanup in the background at most every 10 minutes."""

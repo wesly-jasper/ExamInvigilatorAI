@@ -266,6 +266,11 @@ class RollingOriginalBuffer:
                     return False
                 self._condition.wait(remaining)
 
+    def reopen(self) -> None:
+        """Accept frames again after mark_complete (the buffer is reused for a new capture)."""
+        with self._condition:
+            self._closed = False
+
     def mark_complete(self) -> None:
         """Wake evidence writers when no more source frames will arrive."""
         with self._condition:
@@ -282,6 +287,7 @@ class RollingOriginalBuffer:
 
     def clear(self) -> None:
         with self._lock:
+            self._closed = False
             self._frames.clear()
             self._pinned_events.clear()
             self._pin_start_times.clear()

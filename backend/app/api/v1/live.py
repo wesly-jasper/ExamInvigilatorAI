@@ -491,18 +491,29 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
     if not sess:
         session_slots.release(session_id)
         return
-    evidence_buffer = RollingOriginalBuffer(retention_seconds=settings.EVIDENCE_BUFFER_SECONDS)
-    video = VideoManager(
-        OpenCVCapture(str(clip_path)), source_id=video_id,
-        evidence_buffer=evidence_buffer, preserve_all_frames=True, queue_size=2,
-    )
-    detector = DetectionManager(get_shared_detector())
-    tracker = TrackingManager()
-    rule_engine = RuleEngine()
-    fusion = BehaviorFusion()
-    head_estimator = HeadPoseEstimator()
-    temporal = TemporalHistory(max_size=10, max_duration_seconds=10.0)
     hub: FrameHub = sess["hub"]
+    try:
+        evidence_buffer = RollingOriginalBuffer(retention_seconds=settings.EVIDENCE_BUFFER_SECONDS)
+        video = VideoManager(
+            OpenCVCapture(str(clip_path)), source_id=video_id,
+            evidence_buffer=evidence_buffer, preserve_all_frames=True, queue_size=2,
+        )
+        detector = DetectionManager(get_shared_detector())
+        tracker = TrackingManager()
+        rule_engine = RuleEngine()
+        fusion = BehaviorFusion()
+        head_estimator = HeadPoseEstimator()
+        temporal = TemporalHistory(max_size=10, max_duration_seconds=10.0)
+    except Exception as e:
+        # Setup failed before the main try/finally: still free the slot and end the session.
+        app_logger.exception(f"Live session setup failed for {session_id}: {e}")
+        hub.close()
+        session_slots.release(session_id)
+        _set_session(
+            session_id, state="error", error=f"Session setup failed: {e}",
+            running=False, completed=True, finished_at=time.monotonic(),
+        )
+        return
 
     prev_centers: dict[int, tuple[float, float, float]] = {}
     known_track_ids: set[int] = set()
@@ -898,7 +909,7 @@ async def start_live_exam(req: LiveSessionStartRequest):
     # OpenCV probing blocks; keep it off the event loop.
     total_frames = await asyncio.to_thread(_probe_total_frames, clip_path)
     with live_lock:
-        if session_id in live_sessions:
+        if session_id in live_sessions or session_slots.is_held(session_id):
             raise HTTPException(status_code=409, detail="Session already exists")
         if not session_slots.try_acquire(session_id):
             raise HTTPException(status_code=429, detail=f"Too many concurrent sessions (max {settings.MAX_CONCURRENT_SESSIONS})")
@@ -943,7 +954,14 @@ async def start_live_exam(req: LiveSessionStartRequest):
 
 @router.get("/{session_id}/processed-video", summary="Get the fully annotated analysis video")
 async def get_processed_video(session_id: str):
-    sess = _require_session(session_id)
+    require_safe_id(session_id, "session_id")
+    sess = _get_live_session(session_id)
+    if sess is None:
+        # Finished sessions are pruned from memory; their video stays on disk.
+        path = PROCESSED_DIR / f"{session_id}.mp4"
+        if is_within(path, PROCESSED_DIR) and path.is_file():
+            return FileResponse(path.resolve(), media_type="video/mp4", filename=f"exam-analysis-{session_id}.mp4")
+        raise HTTPException(status_code=404, detail="Session not found")
     if not sess.get("processed_video_ready"):
         if sess.get("state") == "error":
             raise HTTPException(status_code=409, detail=sess.get("error") or "Annotated video could not be created")
@@ -989,6 +1007,7 @@ async def get_live_state(session_id: str):
 @router.get("/{session_id}/status", response_model=LiveSessionStatus, summary="Get live session status")
 async def live_status(session_id: str):
     require_safe_id(session_id, "session_id")
+    prune_finished_sessions(live_sessions, live_lock)
     sess = _snapshot(session_id)
     return LiveSessionStatus(
         session_id=session_id,

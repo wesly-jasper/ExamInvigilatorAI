@@ -12,6 +12,7 @@ interface MediaPickerProps {
   samplesLoading: boolean;
   samplesError: string;
   backendAvailable: boolean;
+  maxUploadBytes: number;
   onSelectFile: (file?: File) => void;
   onSelectSample: (sample: UploadedMedia) => void;
   onClear: () => void;
@@ -38,6 +39,7 @@ function UploadDropZone({
   media,
   error,
   backendAvailable,
+  maxUploadBytes,
   onSelectFile,
   onClear,
   onStart,
@@ -69,7 +71,7 @@ function UploadDropZone({
           <p className="my-4 text-xs text-muted-foreground">or</p>
           <Button onClick={() => inputRef.current?.click()}>Select video</Button>
           <p className="mt-5 text-[10px] uppercase leading-5 text-muted-foreground">
-            MP4 video · Maximum 5 GB · Full video analysis
+            MP4 video · Maximum {formatBytes(maxUploadBytes)} · Full video analysis
           </p>
           {error && <p className="mt-3 text-xs text-violation">{error}</p>}
         </div>
