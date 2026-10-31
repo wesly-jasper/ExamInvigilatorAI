@@ -14,6 +14,7 @@ All times are media/frame timestamps supplied by the caller; the engine never
 reads a wall/monotonic clock while a frame timestamp is available.
 """
 import json
+import math
 import statistics
 import uuid
 from collections import deque
@@ -107,6 +108,7 @@ class RuleResult:
 class StudentRuleTimers:
     hands_off_start: float | None = None
     hands_off_start_frame: int | None = None
+    hands_off_last_seen: float | None = None
     # "desk" (calibrated polygon) or "bbox" (person-bbox wrist status).
     hands_mode: str | None = None
     peeping_start: float | None = None
@@ -125,6 +127,7 @@ class StudentRuleTimers:
     def reset(self) -> None:
         self.hands_off_start = None
         self.hands_off_start_frame = None
+        self.hands_off_last_seen = None
         self.hands_mode = None
         self.peeping_start = None
         self.peeping_start_frame = None
@@ -246,6 +249,54 @@ def _wrist_tuple(value) -> Wrist:
     return None
 
 
+def _bbox_width(bbox) -> Optional[float]:
+    """Width of a BoundingBox-like object or (x1, y1, x2, y2); None if unknown."""
+    if bbox is None:
+        return None
+    try:
+        if hasattr(bbox, "x1"):
+            width = float(bbox.x2) - float(bbox.x1)
+        else:
+            width = float(bbox[2]) - float(bbox[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+    return width if width > 0 else None
+
+
+class ConfirmationGapTracker:
+    """
+    Remembers when each track stopped being CONFIRMED (lost, occluded, tentative).
+    RuleEngine only sees confirmed tracks, so without this a timer started before
+    an occlusion would resume afterwards and count the whole gap as rule time
+    (e.g. hands-off jumping straight to RED with a backdated start).
+    """
+
+    def __init__(self, reset_after_seconds: float) -> None:
+        self.reset_after = float(reset_after_seconds)
+        self._last_confirmed: dict[int, Tuple[float, int]] = {}
+        self._unconfirmed_since: dict[int, float] = {}
+
+    def confirmed(self, track_id: int, timestamp: float, frame_id: int) -> Optional[Tuple[float, int]]:
+        """
+        Mark the track confirmed this frame. Returns (timestamp, frame_id) of its
+        last confirmed frame when it was away longer than reset_after, i.e. the
+        caller should reset its rules (ending incidents there); otherwise None.
+        """
+        since = self._unconfirmed_since.pop(track_id, None)
+        last = self._last_confirmed.get(track_id)
+        self._last_confirmed[track_id] = (float(timestamp), int(frame_id))
+        if since is not None and last is not None and float(timestamp) - since > self.reset_after:
+            return last
+        return None
+
+    def unconfirmed(self, track_id: int, timestamp: float) -> None:
+        self._unconfirmed_since.setdefault(track_id, float(timestamp))
+
+    def forget(self, track_id: int) -> None:
+        self._last_confirmed.pop(track_id, None)
+        self._unconfirmed_since.pop(track_id, None)
+
+
 class RuleEngine:
     """
     Per-student timers + GREEN/YELLOW/RED levels with MalpracticeEvent emission.
@@ -289,7 +340,9 @@ class RuleEngine:
         self._yaw_deviation = float(s.PEEPING_YAW_DEVIATION)
         self._baseline_warmup = float(s.PEEPING_BASELINE_WARMUP_SECONDS)
         self._unknown_grace = float(s.HEAD_TURN_UNKNOWN_GRACE_SECONDS)
+        self._hands_unknown_grace = float(s.HANDS_OFF_UNKNOWN_GRACE_SECONDS)
         self._wrist_conf = float(s.WRIST_CONFIDENCE_THRESHOLD)
+        self._exchange_wrist_distance = float(s.ITEM_EXCHANGE_WRIST_DISTANCE)
         self._calib_w = float(s.DESK_CALIBRATION_WIDTH or 640)
         self._calib_h = float(s.DESK_CALIBRATION_HEIGHT or 480)
 
@@ -535,8 +588,8 @@ class RuleEngine:
         self._student_desk_ids[student_id] = student.get("desk_id")
 
         students_list: list[StudentData] = [student]
-        if students is not None and self._desk_map:
-            # Other students only matter for ITEM_EXCHANGE, which needs desks.
+        if students is not None and (self._desk_map or self._exchange_wrist_distance > 0):
+            # Other students only matter for ITEM_EXCHANGE.
             for other in students:
                 try:
                     other_dict = self._student_dict(other)
@@ -723,15 +776,24 @@ class RuleEngine:
                 self._wrist_inside(student.get("left_wrist"), polygon),
                 self._wrist_inside(student.get("right_wrist"), polygon),
             )
-            outside = any(v is False for v in inside)
+            # True = a wrist is off the desk, False = seen on the desk, None = unknown.
+            if any(v is False for v in inside):
+                outside = True
+            elif any(v is True for v in inside):
+                outside = False
+            else:
+                outside = None
             yellow, red = self._desk_yellow, self._desk_red
         else:
-            # No desk for this student: person-bbox wrist status from fusion.
+            # No desk for this student: wrist status (reach region) from fusion.
             mode = "bbox"
-            outside = (
-                student.get("left_wrist_status") == "OUTSIDE"
-                or student.get("right_wrist_status") == "OUTSIDE"
-            )
+            statuses = (student.get("left_wrist_status"), student.get("right_wrist_status"))
+            if "OUTSIDE" in statuses:
+                outside = True
+            elif "INSIDE" in statuses:
+                outside = False
+            else:
+                outside = None
             yellow, red = self._yellow_hands, self._red_hands
 
         if timers.hands_mode != mode:
@@ -741,12 +803,23 @@ class RuleEngine:
             timers.hands_off_start_frame = None
             results.hands_off_desk.reset()
 
-        if not outside:
+        if outside is None:
+            # Wrist dropout: keep a running incident alive for a short grace gap.
+            if (
+                timers.hands_off_start is None
+                or timers.hands_off_last_seen is None
+                or now - timers.hands_off_last_seen > self._hands_unknown_grace
+            ):
+                outside = False
+        if outside is False:
             results.hands_off_desk.reset()
             timers.hands_off_start = None
+            timers.hands_off_last_seen = None
             return
-        if timers.hands_off_start is None:
-            timers.hands_off_start = now
+        if outside:
+            if timers.hands_off_start is None:
+                timers.hands_off_start = now
+            timers.hands_off_last_seen = now
         self._apply_level(results.hands_off_desk, now - timers.hands_off_start, yellow, red)
 
     def _relative_peeping_direction(self, yaw: float | None, timers: StudentRuleTimers, now: float) -> str | None:
@@ -832,6 +905,8 @@ class RuleEngine:
                 if self._wrist_inside(student.get("left_wrist"), polygon) or self._wrist_inside(student.get("right_wrist"), polygon):
                     exchange_detected = True
                     break
+        elif not self._desk_map and self._exchange_wrist_distance > 0:
+            exchange_detected = any(self._wrists_meet(student, other) for other in students)
         if not exchange_detected:
             results.item_exchange.reset()
             timers.exchange_start = None
@@ -839,6 +914,21 @@ class RuleEngine:
         if timers.exchange_start is None:
             timers.exchange_start = now
         self._apply_level(results.item_exchange, now - timers.exchange_start, self._yellow_ex, self._red_ex)
+
+    def _wrists_meet(self, student: StudentData, other: StudentData) -> bool:
+        """
+        Uncalibrated ITEM_EXCHANGE: a wrist of `student` within
+        ITEM_EXCHANGE_WRIST_DISTANCE x mean person-box width of a wrist of `other`.
+        """
+        if other.get("student_id") == student.get("student_id"):
+            return False
+        widths = [w for w in (_bbox_width(student.get("bbox")), _bbox_width(other.get("bbox"))) if w]
+        if not widths:
+            return False
+        limit = self._exchange_wrist_distance * (sum(widths) / len(widths))
+        mine = [w for w in (student.get("left_wrist"), student.get("right_wrist")) if w and w[2] >= self._wrist_conf]
+        theirs = [w for w in (other.get("left_wrist"), other.get("right_wrist")) if w and w[2] >= self._wrist_conf]
+        return any(math.hypot(a[0] - b[0], a[1] - b[1]) <= limit for a in mine for b in theirs)
 
     # -------------------------------------------------------------
     # Geometry helpers
@@ -932,7 +1022,7 @@ class RuleEngine:
                 f"HANDS_OFF_DESK ({t['hands_off_yellow']:g}/{t['hands_off_red']:g}s bbox, "
                 f"{t['desk_wrist_warning']:g}/{t['desk_wrist_confirm']:g}s desk)",
                 f"PEEPING ({t['peeping_yellow']:g}/{t['peeping_red']:g}s, yaw>{self._yaw_threshold:g})",
-                f"ITEM_EXCHANGE ({t['exchange_yellow']:g}/{t['exchange_red']:g}s, desk map required)",
+                f"ITEM_EXCHANGE ({t['exchange_yellow']:g}/{t['exchange_red']:g}s, desk map or wrist proximity)",
             ],
             "desk_map_size": len(self._desk_map),
             "config": self.config,

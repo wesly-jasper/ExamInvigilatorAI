@@ -22,6 +22,9 @@ from app.ai.detector.models import BoundingBox
 from app.ai.tracker.head_pose import HeadPoseEstimator
 from app.config.settings import settings
 
+# Sentinel: wrist_region not given, so wrists are checked against track_bbox.
+_UNSET = object()
+
 
 @dataclass(slots=True)
 class StudentBehaviorState:
@@ -142,6 +145,7 @@ class BehaviorFusion:
         eye_features: dict = None,
         track_bbox: BoundingBox = None,
         orientation_result: dict | None = None,
+        wrist_region=_UNSET,
     ) -> StudentBehaviorState:
         """
         Create normalized per-student state for Rule Engine.
@@ -227,8 +231,9 @@ class BehaviorFusion:
         conf_thresh = getattr(settings, "WRIST_CONFIDENCE_THRESHOLD", 0.30)
         lw_kpt = behavior_obs.body_pose.left_wrist if behavior_obs.body_pose else None
         rw_kpt = behavior_obs.body_pose.right_wrist if behavior_obs.body_pose else None
-        left_wrist_status = check_wrist_containment(lw_kpt, track_bbox, conf_thresh)
-        right_wrist_status = check_wrist_containment(rw_kpt, track_bbox, conf_thresh)
+        region = wrist_region if wrist_region is not _UNSET else track_bbox
+        left_wrist_status = check_wrist_containment(lw_kpt, region, conf_thresh)
+        right_wrist_status = check_wrist_containment(rw_kpt, region, conf_thresh)
 
         return StudentBehaviorState(
             student_id=student_id,

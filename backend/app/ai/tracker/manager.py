@@ -558,7 +558,7 @@ class TrackingManager:
             bbox = (int(det.bbox.x1), int(det.bbox.y1), int(det.bbox.x2), int(det.bbox.y2))
             t0 = time.perf_counter()
             try:
-                result = estimator.estimate(frame.image, bbox)
+                result = estimator.estimate(frame.image, bbox, _det_keypoints(det))
             except Exception as e:
                 logger.warning("MediaPipe head pose failed for track %s: %s", track.track_id, e)
                 result = None
