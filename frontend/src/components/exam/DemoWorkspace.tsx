@@ -49,14 +49,27 @@ export function DemoWorkspace() {
     />
   );
 
-  if (result && !selected && phase === "results") {
-    // Report completed but no violations found.
-    return (
-      <section id="demo" className="section-shell">
-        <div data-reveal className="section-heading">
-          <p className="eyebrow">Interactive prototype 04</p>
-          <h2>Try the demo.</h2>
-        </div>
+  const noEvents = Boolean(result && !selected && phase === "results");
+
+  const downloadEvidence = () => {
+    if (!selected?.evidence.available || !selected.evidence.videoUrl) return;
+    const anchor = document.createElement("a");
+    anchor.href = selected.evidence.videoUrl;
+    anchor.download = `exam-evidence-${selected.id}.mp4`;
+    anchor.click();
+  };
+
+  return (
+    <section id="demo" className="section-shell">
+      <div data-reveal className="section-heading">
+        <p className="eyebrow">Interactive prototype 04</p>
+        <h2>Try the demo.</h2>
+        <p>
+          Choose an exam video to run the connected student tracking and exam-rule analysis
+          pipeline.
+        </p>
+      </div>
+      {noEvents && result ? (
         <div className="mt-12 flex flex-col items-center gap-6 border border-border bg-surface/70 p-12 text-center">
           <CheckCircle2 className="h-16 w-16 text-success" />
           <h3 className="text-2xl font-semibold uppercase">No events detected</h3>
@@ -77,86 +90,65 @@ export function DemoWorkspace() {
             <RotateCcw className="h-4 w-4" /> New analysis
           </Button>
         </div>
-        {library}
-      </section>
-    );
-  }
-
-  const downloadEvidence = () => {
-    if (!selected?.evidence.available || !selected.evidence.videoUrl) return;
-    const anchor = document.createElement("a");
-    anchor.href = selected.evidence.videoUrl;
-    anchor.download = `exam-evidence-${selected.id}.mp4`;
-    anchor.click();
-  };
-
-  return (
-    <section id="demo" className="section-shell">
-      <div data-reveal className="section-heading">
-        <p className="eyebrow">Interactive prototype 04</p>
-        <h2>Try the demo.</h2>
-        <p>
-          Choose an exam video to run the connected student tracking and exam-rule analysis
-          pipeline.
-        </p>
-      </div>
-      <div className="mt-12 min-h-[620px] border border-border bg-surface/70 p-4 shadow-2xl md:p-7">
-        <div className="mb-6 flex items-center justify-between border-b border-border pb-4">
-          <div className="flex items-center gap-3">
-            <span
-              className={cn(
-                "h-2 w-2",
-                isBackendAvailable ? "bg-success" : "animate-pulse bg-violation",
-              )}
-            />
-            <span className="text-[10px] uppercase tracking-[0.15em]">
-              Exam Invigilation / Analysis console
+      ) : (
+        <div className="mt-12 min-h-[620px] border border-border bg-surface/70 p-4 shadow-2xl md:p-7">
+          <div className="mb-6 flex items-center justify-between border-b border-border pb-4">
+            <div className="flex items-center gap-3">
+              <span
+                className={cn(
+                  "h-2 w-2",
+                  isBackendAvailable ? "bg-success" : "animate-pulse bg-violation",
+                )}
+              />
+              <span className="text-[10px] uppercase tracking-[0.15em]">
+                Exam Invigilation / Analysis console
+              </span>
+            </div>
+            <span className="text-[9px] uppercase text-muted-foreground">
+              {isBackendAvailable ? "Backend connected" : "Backend offline"}
             </span>
           </div>
-          <span className="text-[9px] uppercase text-muted-foreground">
-            {isBackendAvailable ? "Backend connected" : "Backend offline"}
-          </span>
+          {phase === "upload" && (
+            <MediaPicker
+              media={session.media}
+              error={session.mediaError}
+              samples={samples}
+              samplesLoading={samplesLoading}
+              samplesError={samplesError}
+              backendAvailable={isBackendAvailable}
+              maxUploadBytes={session.maxUploadBytes}
+              onSelectFile={session.selectFile}
+              onSelectSample={session.selectSample}
+              onClear={reset}
+              onStart={session.start}
+            />
+          )}
+          {phase === "processing" && (
+            <ProcessingView
+              media={session.media}
+              progress={session.progress}
+              currentStage={session.currentStage}
+              currentOperation={session.currentOperation}
+              stats={session.stats}
+              streamUrl={session.streamUrl}
+              liveStudents={session.liveStudents}
+              liveEvents={liveEvents}
+              error={session.pipelineError}
+              onRetry={session.retry}
+              onCancel={reset}
+            />
+          )}
+          {phase === "results" && result && selected && (
+            <ResultsView
+              result={result}
+              selected={selected}
+              onSelect={selectEvent}
+              onEventReached={openEvent}
+              onReset={reset}
+            />
+          )}
         </div>
-        {phase === "upload" && (
-          <MediaPicker
-            media={session.media}
-            error={session.mediaError}
-            samples={samples}
-            samplesLoading={samplesLoading}
-            samplesError={samplesError}
-            backendAvailable={isBackendAvailable}
-            maxUploadBytes={session.maxUploadBytes}
-            onSelectFile={session.selectFile}
-            onSelectSample={session.selectSample}
-            onClear={reset}
-            onStart={session.start}
-          />
-        )}
-        {phase === "processing" && (
-          <ProcessingView
-            media={session.media}
-            progress={session.progress}
-            currentStage={session.currentStage}
-            currentOperation={session.currentOperation}
-            stats={session.stats}
-            streamUrl={session.streamUrl}
-            liveStudents={session.liveStudents}
-            liveEvents={liveEvents}
-            error={session.pipelineError}
-            onRetry={session.retry}
-            onCancel={reset}
-          />
-        )}
-        {phase === "results" && result && selected && (
-          <ResultsView
-            result={result}
-            selected={selected}
-            onSelect={selectEvent}
-            onEventReached={openEvent}
-            onReset={reset}
-          />
-        )}
-      </div>
+      )}
       {library}
       {phase === "results" && result && selected && (
         <>

@@ -5,13 +5,8 @@ Rule Engine (Phase 6+) consumes BehaviorObservation.
 """
 from app.ai.behavior.schemas import (
     BehaviorObservation,
-    FaceObservation,
-    EyesObservation,
-    GazeObservation,
     HeadPoseObservation,
     BodyPoseObservation,
-    HandsObservation,
-    ObjectsObservation,
     MovementObservation,
 )
 
@@ -30,13 +25,8 @@ except Exception:
 
 __all__ = [
     "BehaviorObservation",
-    "FaceObservation",
-    "EyesObservation",
-    "GazeObservation",
     "HeadPoseObservation",
     "BodyPoseObservation",
-    "HandsObservation",
-    "ObjectsObservation",
     "MovementObservation",
     "HeadPose3DEstimator",
     "HeadPose3DResult",
