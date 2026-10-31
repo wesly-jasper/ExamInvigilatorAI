@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     SESSION_TTL_SECONDS: float = 600.0
     MAX_UPLOAD_MB: int = 2048
     UPLOAD_DIR: str = "uploads"
+    # Full annotated videos of live sessions.
+    PROCESSED_VIDEO_DIR: str = "clips/processed"
 
     # Rule engine thresholds (single source of truth; seconds).
     HANDS_OFF_YELLOW: float = 2.0

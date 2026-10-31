@@ -21,7 +21,7 @@ from typing import Dict, List, Optional
 
 from loguru import logger
 
-from app.config.settings import PROJECT_ROOT, resolve_project_path, settings
+from app.config.settings import resolve_project_path, settings
 from app.core.validation import is_safe_id
 from app.services.rule_engine import EventStatus, MalpracticeEvent, Severity, get_event_interval
 
@@ -77,10 +77,10 @@ class ViolationService:
         self._last_cleanup = 0.0
         self._cleanup_lock = threading.Lock()
         # Directories of generated/uploaded videos that retention also prunes.
-        # Tests never touch the real ones unless they pass their own.
+        # Tests never touch any unless they pass their own.
         if media_dirs is None:
             media_dirs = [] if os.environ.get(TESTING_ENV) == "1" else [
-                PROJECT_ROOT / "clips" / "processed", resolve_project_path(settings.UPLOAD_DIR),
+                resolve_project_path(settings.PROCESSED_VIDEO_DIR), resolve_project_path(settings.UPLOAD_DIR),
             ]
         self.media_dirs = [Path(p) for p in media_dirs]
         self._initialize_database()
@@ -596,7 +596,9 @@ class ViolationService:
         return removed
 
     def schedule_cleanup(self) -> bool:
-        """Run cleanup in the background at most every 10 minutes."""
+        """Run cleanup in the background at most every 10 minutes (never under tests)."""
+        if os.environ.get(TESTING_ENV) == "1":
+            return False
         if time.monotonic() - self._last_cleanup < _CLEANUP_MIN_INTERVAL and self._last_cleanup:
             return False
         self._last_cleanup = time.monotonic()

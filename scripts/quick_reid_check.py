@@ -1,12 +1,16 @@
+"""Manual check: tracker + ReID on sample_clips/clip2.mp4 (not a pytest test)."""
+import pathlib
 import sys
-sys.path.insert(0, r"D:\clg project\ExamInvigilationAI\backend")
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
 from app.ai.detector.manager import DetectionManager
 from app.ai.detector.yolo import YOLODetector
 from app.ai.tracker.manager import TrackingManager
 from app.ai.video.capture import OpenCVCapture
 from app.ai.video.manager import VideoManager
 import time
-video = VideoManager(OpenCVCapture(r"D:\clg project\ExamInvigilationAI\sample_clips\clip2.mp4"), source_id='exam_video')
+video = VideoManager(OpenCVCapture(str(ROOT / "sample_clips" / "clip2.mp4")), source_id='exam_video')
 detector = DetectionManager(YOLODetector())
 tracker = TrackingManager()
 video.start()

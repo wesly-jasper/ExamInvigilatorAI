@@ -1,5 +1,12 @@
+"""Manual demo: detection + tracking on sample_clips/clip5.mp4 in an OpenCV window."""
+import pathlib
+import sys
 import time
+
 import cv2
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
 
 from app.ai.detector.manager import DetectionManager
 from app.ai.detector.yolo import YOLODetector
@@ -8,7 +15,7 @@ from app.ai.video.capture import OpenCVCapture
 from app.ai.video.manager import VideoManager
 
 
-VIDEO_PATH = r"D:\clg project\ExamInvigilationAI\sample_clips\clip5.mp4"
+VIDEO_PATH = str(ROOT / "sample_clips" / "clip5.mp4")
 
 
 def main():
