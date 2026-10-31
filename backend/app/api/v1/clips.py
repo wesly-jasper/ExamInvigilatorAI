@@ -4,6 +4,7 @@ live pipeline (annotated preview + optional synthetic demo violation), and
 browse evidence saved on disk.
 """
 import json
+import os
 import threading
 import time
 import uuid
@@ -23,7 +24,7 @@ from app.ai.video.manager import VideoManager
 from app.api.v1.video import resolve_video_path
 from app.config.settings import PROJECT_ROOT, settings
 from app.core.logger import app_logger
-from app.core.validation import is_safe_id, is_within, require_safe_id
+from app.core.validation import is_safe_id, is_within, require_safe_id, to_safe_id
 from app.services.evidence_manager import EvidenceManager
 from app.services.rule_engine import EventStatus, MalpracticeEvent, Severity
 from app.services.runtime import (
@@ -39,6 +40,8 @@ router = APIRouter(prefix="/clips", tags=["Clips"])
 
 SAMPLE_DIR = PROJECT_ROOT / "sample_clips"
 MAX_CLIP_FRAMES = 500
+# The preview is written here and renamed into place once complete.
+PARTIAL_PREVIEW_NAME = "preview_annotated.partial.mp4"
 
 # session_id -> {hub, running, completed, frames_processed, violations_created, ...}
 live_sessions: dict[str, dict] = {}
@@ -57,10 +60,24 @@ def _evidence_root() -> Path:
 def _resolve_clip(clip_name: str) -> Path:
     clip_name = (clip_name or "").strip()
     stem = clip_name[:-4] if clip_name.lower().endswith(".mp4") else clip_name
-    clip_path = resolve_video_path(require_safe_id(stem, "clip_name"))
+    # Listed names may contain spaces; they resolve through the same sanitized ID as /video/samples.
+    clip_path = resolve_video_path(stem if is_safe_id(stem) else require_safe_id(to_safe_id(stem), "clip_name"))
     if clip_path is None:
         raise HTTPException(status_code=404, detail=f"Clip not found: {clip_name}")
     return clip_path
+
+
+def _session_id_in_use(session_id: str) -> bool:
+    """True if a clip or live-exam session already uses this ID (running or kept in memory)."""
+    from app.api.v1 import live as live_api
+
+    with live_lock:
+        if session_id in live_sessions:
+            return True
+    with live_api.live_lock:
+        if session_id in live_api.live_sessions:
+            return True
+    return session_slots.is_held(session_id)
 
 
 def _new_session_id(requested: Optional[str], prefix: str, stem: str) -> str:
@@ -131,7 +148,11 @@ def get_preview(session_id: str):
     require_safe_id(session_id, "session_id")
     base = _evidence_root()
     target = base / session_id / "preview_annotated.mp4"
-    if not is_within(target, base) or not target.is_file():
+    if not is_within(target, base):
+        raise HTTPException(status_code=404, detail="Preview not found")
+    if not target.is_file():
+        if (base / session_id / PARTIAL_PREVIEW_NAME).is_file():
+            raise HTTPException(status_code=425, detail="Preview is still being written")
         raise HTTPException(status_code=404, detail="Preview not found")
     return FileResponse(path=str(target.resolve()), media_type="video/mp4", filename="preview_annotated.mp4")
 
@@ -185,6 +206,7 @@ def _run_clip_pipeline(
     preview_dir = _evidence_root() / session_id
     preview_dir.mkdir(parents=True, exist_ok=True)
     preview_path = preview_dir / "preview_annotated.mp4"
+    partial_path = preview_dir / PARTIAL_PREVIEW_NAME
     result = {"frames": 0, "dets": 0, "tracks": 0, "violations": [], "buffer_size": 0,
               "preview_path": preview_path, "error": None}
     if not video.start():
@@ -221,7 +243,7 @@ def _run_clip_pipeline(
                     fps = float(getattr(f, "fps", 25.0) or 25.0)
                     fps = fps if 1 <= fps <= 120 else 25.0
                     for codec in ("avc1", "mp4v"):
-                        writer = cv2.VideoWriter(str(preview_path), cv2.VideoWriter_fourcc(*codec), fps, size)
+                        writer = cv2.VideoWriter(str(partial_path), cv2.VideoWriter_fourcc(*codec), fps, size)
                         if writer.isOpened():
                             break
                         writer.release()
@@ -241,6 +263,10 @@ def _run_clip_pipeline(
     finally:
         if writer is not None:
             writer.release()
+            try:
+                os.replace(partial_path, preview_path)
+            except OSError as exc:
+                app_logger.warning(f"Could not publish preview for {session_id}: {exc}")
         video.stop()
         detector.stop()
     return result
@@ -343,7 +369,7 @@ def start_live(req: LiveStartRequest):
     session_id = _new_session_id(req.session_id, "live", clip_path.stem)
     max_frames = max(1, min(int(req.max_frames), MAX_CLIP_FRAMES))
     with live_lock:
-        if session_id in live_sessions:
+        if session_id in live_sessions or session_slots.is_held(session_id):
             raise HTTPException(status_code=409, detail="Session already exists")
         if not session_slots.try_acquire(session_id):
             raise HTTPException(status_code=429, detail=f"Too many concurrent sessions (max {settings.MAX_CONCURRENT_SESSIONS})")
@@ -388,6 +414,7 @@ async def live_stream(session_id: str):
 @router.get("/live/{session_id}/status", summary="Live status")
 def live_status(session_id: str):
     require_safe_id(session_id, "session_id")
+    prune_finished_sessions(live_sessions, live_lock)
     sess = _get_live_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -421,6 +448,8 @@ def process_clip(req: ProcessRequest):
     clip_path = _resolve_clip(req.clip_name)
     session_id = _new_session_id(req.session_id, "clip", clip_path.stem)
     max_frames = max(1, min(int(req.max_frames), MAX_CLIP_FRAMES))
+    if _session_id_in_use(session_id):
+        raise HTTPException(status_code=409, detail="Session already exists")
     if not session_slots.try_acquire(session_id):
         raise HTTPException(status_code=429, detail=f"Too many concurrent sessions (max {settings.MAX_CONCURRENT_SESSIONS})")
     try:

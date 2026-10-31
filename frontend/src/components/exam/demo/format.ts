@@ -11,7 +11,8 @@ export const STAGE_LABELS: Record<string, string> = {
 /** Stage ordering for the progress list. */
 export const PIPELINE_STAGES = ["UPLOADING", "STARTING", "RUNNING", "COMPLETED"];
 
-export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024;
+/** Used until /health reports the backend's MAX_UPLOAD_MB (backend default: 2048 MB). */
+export const DEFAULT_MAX_UPLOAD_BYTES = 2048 * 1024 * 1024;
 
 export const formatBytes = (size: number) => {
   const units = ["B", "KB", "MB", "GB"];

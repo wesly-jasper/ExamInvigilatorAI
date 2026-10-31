@@ -125,6 +125,7 @@ export function DemoWorkspace() {
             samplesLoading={samplesLoading}
             samplesError={samplesError}
             backendAvailable={isBackendAvailable}
+            maxUploadBytes={session.maxUploadBytes}
             onSelectFile={session.selectFile}
             onSelectSample={session.selectSample}
             onClear={reset}

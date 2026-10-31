@@ -52,7 +52,7 @@ async def session_state_alias(session_id: str):
 
 
 @session_router.get("/{session_id}/violations", response_model=ViolationListResponse, summary="List violations by session")
-async def list_session_violations(
+def list_session_violations(
     session_id: str,
     limit: int = Query(50, ge=0, le=1000),
     offset: int = Query(0, ge=0),
@@ -66,7 +66,7 @@ async def list_session_violations(
     violations = []
     for item in items:
         ev = item["event"]
-        info = violation_service.get_evidence_info(str(ev.event_id))
+        info = violation_service.get_evidence_info(str(ev.event_id), search_all_sessions=False)
         violations.append(malpractice_to_violation(ev, item["session_id"], info))
     return ViolationListResponse(total=total, limit=limit, offset=offset, violations=violations)
 

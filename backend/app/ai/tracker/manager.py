@@ -490,7 +490,8 @@ class TrackingManager:
         if extractor is None or frame is None or frame.image is None:
             return
         for track in self.tracks:
-            if track.state != TrackState.CONFIRMED:
+            # Unmatched tracks only have a predicted box, which may not contain the person.
+            if track.state != TrackState.CONFIRMED or track.statistics.misses > 0:
                 continue
             prev = prev_states.get(track.track_id)
             is_transition = prev is not None and prev != TrackState.CONFIRMED
@@ -504,6 +505,8 @@ class TrackingManager:
                 logger.warning("ReID extraction failed for track %s: %s", track.track_id, e)
                 continue
             self._reid_latencies_ms.append((time.perf_counter() - t0) * 1000)
+            if emb is None or not np.any(emb):
+                continue  # empty/invalid crop: a zero vector would poison appearance matching
             track.feature_history.append(emb)
             if len(track.feature_history) > FEATURE_HISTORY_SIZE:
                 del track.feature_history[0]

@@ -119,6 +119,8 @@ export interface HealthStatus {
   service: string;
   version: string;
   phase: number;
+  /** Backend upload limit in MB (MAX_UPLOAD_MB); absent when the backend is offline. */
+  maxUploadMb?: number | undefined;
 }
 
 // ---------------------------------------------------------------------------

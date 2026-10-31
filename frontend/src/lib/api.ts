@@ -52,8 +52,9 @@ export class ApiError extends Error {
 
 function detailMessage(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
-  const detail = (payload as { detail?: unknown }).detail;
+  const { detail, message } = payload as { detail?: unknown; message?: unknown };
   if (typeof detail === "string" && detail) return detail;
+  if (typeof message === "string" && message) return message;
   if (Array.isArray(detail)) {
     const messages = detail
       .map((item) =>
@@ -123,13 +124,14 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export async function checkBackendHealth(): Promise<HealthStatus> {
   try {
     const result = await request<{
-      data?: { status?: string; service?: string; version?: string };
+      data?: { status?: string; service?: string; version?: string; max_upload_mb?: number };
     }>("/api/v1/health");
     return {
       status: result.data?.status === "healthy" ? "healthy" : "unhealthy",
       service: result.data?.service ?? "ExamInvigilatorAI",
       version: result.data?.version ?? "unknown",
       phase: 0,
+      maxUploadMb: result.data?.max_upload_mb,
     };
   } catch {
     return { status: "unhealthy", service: "ExamInvigilatorAI", version: "unknown", phase: 0 };
