@@ -123,7 +123,9 @@ class Settings(BaseSettings):
     # Live analysis runs on every Nth source frame (evidence clips keep all frames).
     LIVE_FRAME_STRIDE: int = 3
 
-    ORIENTATION_ENABLED: bool = True
+    # Body orientation (FORWARD/LEFT/RIGHT/DOWN) is diagnostic only: no rule reads it,
+    # so it is off by default to save per-frame work.
+    ORIENTATION_ENABLED: bool = False
     ORIENTATION_HISTORY_SIZE: int = 7
     ORIENTATION_LEFT_RIGHT_THRESHOLD: float = 0.28
     ORIENTATION_DOWN_THRESHOLD: float = 0.22

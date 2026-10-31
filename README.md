@@ -210,6 +210,7 @@ All settings live in `backend/app/config/settings.py` and can be overridden in
 | `WRIST_REACH_MARGIN` | `0.75` | Without desk calibration: a wrist this many shoulder-widths beyond the shoulders is "off the desk" |
 | `WRIST_OUTSIDE_WARNING_SECONDS` / `WRIST_OUTSIDE_CONFIRM_SECONDS` | `5` / `10` | Hands-off warning / violation seconds **when desk calibration is used** |
 | `RULE_GAP_RESET_SECONDS` | `1.0` | A student lost/occluded longer than this restarts their rule timers |
+| `ORIENTATION_ENABLED` | `false` | Per-frame body orientation (FORWARD/LEFT/RIGHT/DOWN); diagnostic only, no rule uses it |
 | `DESK_CALIBRATION_FILE` | unset | Optional desk polygon map (see below) |
 | `DEBUG` | `false` | Debug logging |
 | `LOG_DIR` | `logs` | Application log (`app.log`) and, with `DIAGNOSTIC_MODE`, `tracking_diagnostic.log` |

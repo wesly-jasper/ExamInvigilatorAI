@@ -48,7 +48,6 @@ from app.services.runtime import (
     prune_finished_sessions,
     session_slots,
 )
-from app.services.temporal_history import TemporalHistory
 from app.services.violation_service import violation_service
 
 router = APIRouter(prefix="/live", tags=["Live Exam"])
@@ -104,7 +103,6 @@ class StudentTrackState(BaseModel):
     reid_embedding: bool = False
     velocity: Optional[dict] = None
     face_present: bool = False
-    eye_state: str = "unknown"
     body_movement: Optional[float] = None
     movement_state: str = "unknown"
     head_direction: str = "UNKNOWN"
@@ -503,7 +501,6 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
         rule_engine = RuleEngine()
         fusion = BehaviorFusion()
         head_estimator = HeadPoseEstimator()
-        temporal = TemporalHistory(max_size=10, max_duration_seconds=10.0)
     except Exception as e:
         # Setup failed before the main try/finally: still free the slot and end the session.
         app_logger.exception(f"Live session setup failed for {session_id}: {e}")
@@ -632,7 +629,6 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
             for removed_id in known_track_ids - current_ids:
                 handle_events(rule_engine.remove_student(removed_id, end_time=frame_ts, end_frame=frame_id))
                 prev_centers.pop(removed_id, None)
-                temporal.clear_student(removed_id)
                 confirmation_gaps.forget(removed_id)
             known_track_ids = current_ids
 
@@ -707,10 +703,6 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                         movement_state = "moving" if body_movement > 50 else "stationary" if body_movement < 5 else "normal"
                         beh_state.body_movement = body_movement
                         beh_state.movement_state = movement_state
-                    temporal.append(track_id, "movement", MovementObservation(
-                        available=body_movement is not None, body_movement=body_movement,
-                        velocity_x=vx, velocity_y=vy, frame_id=frame_id, timestamp=frame_ts,
-                    ), timestamp=frame_ts)
 
                     if state_name != "confirmed":
                         confirmation_gaps.unconfirmed(track_id, frame_ts)
@@ -757,7 +749,6 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                         "reid_embedding": bool(getattr(t, "feature_history", None)),
                         "velocity": {"x": vx, "y": vy},
                         "face_present": head_detected,
-                        "eye_state": "unknown",
                         "body_movement": body_movement,
                         "movement_state": movement_state,
                         "head_direction": head_dir,

@@ -20,6 +20,9 @@ export function EvidenceReviewPanel({
   onDownload: () => void;
 }) {
   const [reviewState, setReviewState] = useState<Record<string, ReviewState>>({});
+  const [reviewError, setReviewError] = useState("");
+
+  useEffect(() => setReviewError(""), [selected.id]);
 
   useEffect(() => {
     let active = true;
@@ -39,16 +42,22 @@ export function EvidenceReviewPanel({
   }, [selected.id]);
 
   const handleReview = async (action: ReviewAction) => {
+    const eventId = selected.id;
+    const previous = reviewState[eventId];
+    setReviewError("");
     try {
-      setReviewState((s) => ({ ...s, [selected.id]: "pending" }));
-      await submitViolationReview(selected.id, action);
-      setReviewState((s) => ({ ...s, [selected.id]: action }));
-    } catch {
+      setReviewState((s) => ({ ...s, [eventId]: "pending" }));
+      await submitViolationReview(eventId, action);
+      setReviewState((s) => ({ ...s, [eventId]: action }));
+    } catch (error) {
       setReviewState((s) => {
         const next = { ...s };
-        delete next[selected.id];
+        if (previous && previous !== "pending") next[eventId] = previous;
+        else delete next[eventId];
         return next;
       });
+      const reason = error instanceof Error ? error.message : "";
+      setReviewError(`Review was not saved${reason ? `: ${reason}` : ""}. Try again.`);
     }
   };
 
@@ -124,6 +133,11 @@ export function EvidenceReviewPanel({
                 <ShieldX className="h-3 w-3" /> Reject
               </Button>
             </div>
+            {reviewError && (
+              <p role="alert" className="mt-3 text-xs text-violation">
+                {reviewError}
+              </p>
+            )}
           </div>
           <div className="mt-5 flex flex-col gap-3 sm:flex-row lg:flex-col">
             <Button onClick={onOpen} disabled={!selected.evidence.available}>
