@@ -291,7 +291,7 @@ def _run_exchange(other_wrist):
     engine = RuleEngine(desk_map={})
     me = _student(1, (0.0, 0.0, 200.0, 300.0), (190.0, 200.0, 0.9))
     other = _student(2, (210.0, 0.0, 410.0, 300.0), other_wrist)
-    for t in np.arange(0.0, 2.1, 0.1):
+    for t in np.arange(0.0, 3.1, 0.1):
         engine.evaluate(dict(me), timestamp=float(t), students=[dict(me), dict(other)])
     return engine.get_student_result(1).item_exchange.level
 

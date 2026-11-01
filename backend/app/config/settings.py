@@ -62,12 +62,12 @@ class Settings(BaseSettings):
     PROCESSED_VIDEO_DIR: str = "clips/processed"
 
     # Rule engine thresholds (single source of truth; seconds).
-    HANDS_OFF_YELLOW: float = 2.0
+    HANDS_OFF_YELLOW: float = 1.0
     HANDS_OFF_RED: float = 3.0
-    PEEPING_YELLOW: float = 2.0
+    PEEPING_YELLOW: float = 1.0
     PEEPING_RED: float = 3.0
-    ITEM_EXCHANGE_YELLOW: float = 1.5
-    ITEM_EXCHANGE_RED: float = 2.0
+    ITEM_EXCHANGE_YELLOW: float = 1.0
+    ITEM_EXCHANGE_RED: float = 3.0
     # Without desk calibration: exchange = a wrist within this fraction of the
     # (mean) person-box width of a neighbour's wrist. 0 disables the fallback.
     ITEM_EXCHANGE_WRIST_DISTANCE: float = 0.25
@@ -115,8 +115,8 @@ class Settings(BaseSettings):
     DESK_CALIBRATION_WIDTH: int = 640
     DESK_CALIBRATION_HEIGHT: int = 480
     # YELLOW/RED thresholds used when a calibrated desk polygon is applied.
-    WRIST_OUTSIDE_WARNING_SECONDS: float = 5.0
-    WRIST_OUTSIDE_CONFIRM_SECONDS: float = 10.0
+    WRIST_OUTSIDE_WARNING_SECONDS: float = 1.0
+    WRIST_OUTSIDE_CONFIRM_SECONDS: float = 3.0
 
     MEDIAPIPE_HEAD_POSE_ENABLED: bool = True
     MEDIAPIPE_MIN_DETECTION_CONFIDENCE: float = 0.5
