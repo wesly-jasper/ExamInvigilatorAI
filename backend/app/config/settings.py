@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     MAX_EVENT_EVIDENCE_SECONDS: float = 30.0
     EVIDENCE_RETENTION_DAYS: int = 14
     EVIDENCE_WAIT_TIMEOUT_SECONDS: float = 120.0
+    # Live clips are encoded by a worker process fenced onto the last N logical
+    # CPUs (0 = no fence) so encoding does not slow live analysis down.
+    EVIDENCE_ENCODE_CPUS: int = 4
+    EVIDENCE_ENCODE_DECODE_THREADS: int = 2
 
     # Sessions / uploads
     MAX_CONCURRENT_SESSIONS: int = 2

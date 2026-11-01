@@ -39,7 +39,7 @@ from app.api.v1.video import resolve_video_path
 from app.config.settings import PROJECT_ROOT, resolve_project_path, settings
 from app.core.logger import app_logger
 from app.core.validation import is_within, require_safe_id
-from app.services.evidence_manager import EvidenceManager, find_ffmpeg
+from app.services.evidence_manager import EvidenceManager, find_ffmpeg, shutdown_encode_pool, warm_encode_pool
 from app.services.rule_engine import ConfirmationGapTracker, EventStatus, RuleEngine, get_event_interval
 from app.services.runtime import (
     FrameHub,
@@ -199,7 +199,11 @@ def _trigger_evidence_async(buffer: RollingOriginalBuffer, event, session_id: st
         try:
             # Evidence is produced after the event ended; its buffer pin keeps
             # pre-event/activity frames while the post-window arrives.
-            EvidenceManager(buffer, wait_timeout_seconds=settings.EVIDENCE_WAIT_TIMEOUT_SECONDS).create_evidence(
+            # Clip decoding/encoding runs in a CPU-fenced worker process so it
+            # does not slow live analysis down.
+            EvidenceManager(
+                buffer, wait_timeout_seconds=settings.EVIDENCE_WAIT_TIMEOUT_SECONDS, encode_in_subprocess=True,
+            ).create_evidence(
                 event,
                 session_id=session_id,
                 source_id=source_id,
@@ -272,6 +276,7 @@ def shutdown_live_sessions(timeout: float = 20.0) -> int:
     pending = [t.name for t in workers + finishers if isinstance(t, threading.Thread) and t.is_alive()]
     if pending:
         app_logger.warning(f"Shutdown timed out waiting for: {', '.join(pending)}")
+    shutdown_encode_pool(timeout=max(0.0, deadline - time.monotonic()))
     return len(running)
 
 
@@ -616,6 +621,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
         rule_engine = RuleEngine()
         fusion = BehaviorFusion()
         head_estimator = HeadPoseEstimator()
+        warm_encode_pool()
     except Exception as e:
         # Setup failed before the main try/finally: still free the slot and end the session.
         app_logger.exception(f"Live session setup failed for {session_id}: {e}")

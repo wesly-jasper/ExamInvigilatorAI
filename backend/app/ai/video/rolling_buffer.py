@@ -71,6 +71,16 @@ class BufferedFrame:
             return raw
         return cv2.imdecode(np.frombuffer(self._jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
 
+    def payload(self) -> tuple:
+        """Picklable image data: ("jpeg", bytes) once encoded, else ("raw", array)."""
+        jpeg = self._jpeg
+        if jpeg is None:
+            raw = self._raw
+            if raw is not None:
+                return "raw", raw
+            jpeg = self._jpeg  # encoded between the two reads
+        return "jpeg", jpeg
+
     @property
     def nbytes(self) -> int:
         jpeg = self._jpeg
