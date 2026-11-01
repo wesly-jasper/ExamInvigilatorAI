@@ -371,6 +371,10 @@ def _draw_hud(disp, students: list[dict], frame_id: int, fps_val: float, scale: 
     """Draw the overlay. ``scale`` maps source-frame coordinates onto ``disp``."""
     h_img, w_img = disp.shape[:2]
     for info in students:
+        # A LOST track is only the student's last known box, kept so the ID can resume;
+        # drawing it puts a second box next to whoever is there now.
+        if info.get("state") in ("lost", "tentative_lost"):
+            continue
         bx1, by1, bx2, by2 = (int(v * scale) for v in info.get("bbox", [0, 0, 0, 0]))
         has_violation = bool(info.get("violation_active"))
         warnings = info.get("warning_violations") or []
