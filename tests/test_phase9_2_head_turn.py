@@ -314,7 +314,7 @@ class TestHeadTurnTemporalPersistence:
         assert _settings.PEEPING_RELATIVE_YAW is True
         assert _settings.PEEPING_YAW_DEVIATION == 30.0
         assert _settings.PEEPING_BASELINE_WARMUP_SECONDS == 1.5
-        assert (YELLOW, RED) == (2.0, 3.0)
+        assert (YELLOW, RED) == (1.0, 3.0)
 
     def _assert_lifecycle(self, direction):
         engine = RuleEngine(desk_map={})
@@ -674,14 +674,14 @@ class TestEndToEndPipeline:
 class TestSettingsConfiguration:
 
     def test_head_turn_duration_configurable(self):
-        """HEAD_TURN_DURATION_SECONDS defaults to 2.0."""
+        """HEAD_TURN_DURATION_SECONDS defaults to 1.0."""
         from app.config.settings import settings
-        assert settings.HEAD_TURN_DURATION_SECONDS == 2.0
+        assert settings.HEAD_TURN_DURATION_SECONDS == 1.0
 
     def test_wrist_outside_duration_configurable(self):
-        """WRIST_OUTSIDE_DURATION_SECONDS defaults to 2.0."""
+        """WRIST_OUTSIDE_DURATION_SECONDS defaults to 1.0."""
         from app.config.settings import settings
-        assert settings.WRIST_OUTSIDE_DURATION_SECONDS == 2.0
+        assert settings.WRIST_OUTSIDE_DURATION_SECONDS == 1.0
 
     def test_head_yaw_threshold_configurable(self):
         """HEAD_YAW_THRESHOLD defaults to 20.0."""

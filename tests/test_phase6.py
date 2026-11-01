@@ -189,9 +189,9 @@ def test_rule_normal_to_candidate():
     events = engine.evaluate(_hands(1, 100.0, 10), timestamp=100.0, frame_id=10)
     assert events == []
     assert engine._get_rule_state(1, "HANDS_OFF_DESK").state == "CANDIDATE"
-    events = _run(engine, 1, 100.1, 101.9, fid0=11)
-    assert events == [], "no event before the YELLOW threshold (2.0 s)"
-    events = engine.evaluate(_hands(1, 102.0, 40), timestamp=102.0, frame_id=40)
+    events = _run(engine, 1, 100.1, 100.9, fid0=11)
+    assert events == [], "no event before the YELLOW threshold (1.0 s)"
+    events = engine.evaluate(_hands(1, 101.0, 40), timestamp=101.0, frame_id=40)
     assert len(events) == 1
     ev = events[0]
     assert ev.rule_id == ev.event_type == "HANDS_OFF_DESK"
@@ -223,8 +223,8 @@ def test_rule_one_frame_spike_ignored():
     events += engine.evaluate(_hands(1, 100.1, 11, outside=False), timestamp=100.1, frame_id=11)
     assert events == []
     assert engine._get_rule_state(1, "HANDS_OFF_DESK").state == "NORMAL"
-    # A later run restarts the timer from scratch (1.9 s < YELLOW).
-    events = _run(engine, 1, 101.0, 102.9, fid0=20)
+    # A later run restarts the timer from scratch (0.9 s < YELLOW).
+    events = _run(engine, 1, 101.0, 101.9, fid0=20)
     assert events == [], "timer must restart after the spike"
     print("PASS one-frame spike ignored")
 

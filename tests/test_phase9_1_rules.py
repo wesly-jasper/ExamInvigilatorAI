@@ -134,23 +134,23 @@ def test_head_turn_interruption_resets_timer(absolute_yaw):
             create_test_state(student_id=student_id, frame_id=fid, timestamp=t, track_bbox=bbox, head_direction=direction),
             timestamp=t, frame_id=fid))
 
-    # t=0.0s to t=1.5s LEFT (< 2.0s YELLOW)
+    # t=0.0s to t=0.5s LEFT (< 1.0s YELLOW)
     step(1, 0.0, "LEFT")
-    step(37, 1.5, "LEFT")
-    # t=1.8s: interruption to CENTER
-    step(45, 1.8, "CENTER")
-    # t=2.0s to t=3.9s LEFT again (1.9s after reset)
-    step(50, 2.0, "LEFT")
-    step(97, 3.9, "LEFT")
-    assert collected == [], "Timer should have reset at t=1.8s; 1.9s since t=2.0s is below YELLOW"
+    step(13, 0.5, "LEFT")
+    # t=0.8s: interruption to CENTER
+    step(20, 0.8, "CENTER")
+    # t=1.0s to t=1.9s LEFT again (0.9s after reset)
+    step(25, 1.0, "LEFT")
+    step(47, 1.9, "LEFT")
+    assert collected == [], "Timer should have reset at t=0.8s; 0.9s since t=1.0s is below YELLOW"
     # Control: without the interruption the same span would have produced a candidate
-    step(100, 4.0, "LEFT")
+    step(50, 2.0, "LEFT")
     assert len(collected) == 1 and collected[0].status == EventStatus.CANDIDATE
-    assert collected[0].event_start == 2.0
+    assert collected[0].event_start == 1.0
 
 
 def test_wrist_outside_temporal_persistence_and_violation():
-    """Verify WRIST_OUTSIDE_REGION triggers after 2.0s continuous wrist OUTSIDE (bbox fallback, no desk map)."""
+    """Verify WRIST_OUTSIDE_REGION triggers after 1.0s continuous wrist OUTSIDE (bbox fallback, no desk map)."""
     rule_engine = RuleEngine(desk_map={})
     student_id = 3
     bbox = [100.0, 100.0, 300.0, 400.0]
@@ -163,20 +163,20 @@ def test_wrist_outside_temporal_persistence_and_violation():
     events = rule_engine.evaluate(state_0, timestamp=0.0, frame_id=1)
     assert len(events) == 0, "No violation at t=0.0s"
 
-    # Frame 2: t=1.5s - Left wrist OUTSIDE (1.5s < 2.0s)
+    # Frame 2: t=0.5s - Left wrist OUTSIDE (0.5s < 1.0s)
     state_1 = create_test_state(
-        student_id=student_id, frame_id=37, timestamp=1.5,
+        student_id=student_id, frame_id=13, timestamp=0.5,
         track_bbox=bbox, head_direction="CENTER", left_wrist_status="OUTSIDE", right_wrist_status="INSIDE"
     )
-    events = rule_engine.evaluate(state_1, timestamp=1.5, frame_id=37)
-    assert len(events) == 0, "No violation at t=1.5s"
+    events = rule_engine.evaluate(state_1, timestamp=0.5, frame_id=13)
+    assert len(events) == 0, "No violation at t=0.5s"
 
-    # Frame 3: t=2.0s - Left wrist OUTSIDE (2.0s >= 2.0s -> VIOLATION!)
+    # Frame 3: t=1.0s - Left wrist OUTSIDE (1.0s >= 1.0s -> VIOLATION!)
     state_2 = create_test_state(
-        student_id=student_id, frame_id=50, timestamp=2.0,
+        student_id=student_id, frame_id=25, timestamp=1.0,
         track_bbox=bbox, head_direction="CENTER", left_wrist_status="OUTSIDE", right_wrist_status="INSIDE"
     )
-    events = rule_engine.evaluate(state_2, timestamp=2.0, frame_id=50)
+    events = rule_engine.evaluate(state_2, timestamp=1.0, frame_id=25)
     assert len(events) == 1
     ev = events[0]
     assert ev.rule_id == ev.event_type == "HANDS_OFF_DESK"
