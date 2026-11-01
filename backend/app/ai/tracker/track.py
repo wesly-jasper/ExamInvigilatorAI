@@ -90,6 +90,12 @@ class StudentTrack(Track):
     def miss(self):
 
         self.statistics.misses += 1
+        # Hold the box where the person was last seen: coasting on a (jittery) velocity
+        # drifts it off a seated student, who then comes back under a new ID.
+        try:
+            self.motion.motion_model.filter.x[4:8] = 0.0
+        except (AttributeError, TypeError):
+            pass
 
         # CONFIRMED -> LOST after lost_threshold consecutive misses (distinct from max_misses)
         if self.state == TrackState.CONFIRMED and self.statistics.misses >= self.lost_threshold:
