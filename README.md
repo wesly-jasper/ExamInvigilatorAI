@@ -222,9 +222,9 @@ All settings live in `backend/app/config/settings.py` and can be overridden in
 
 | Rule | Trigger | Warning | Violation |
 |---|---|---|---|
-| `HANDS_OFF_DESK` | A wrist reaching sideways beyond the student's shoulders (or, with desk calibration, off their desk polygon) | 2 s (desk: 5 s) | 3 s (desk: 10 s) |
-| `PEEPING` | Head turned towards a neighbour | 2 s | 3 s |
-| `ITEM_EXCHANGE` | A wrist close to a neighbouring student's wrist (or, with desk calibration, inside a neighbour's desk polygon) | 1.5 s | 2 s |
+| `HANDS_OFF_DESK` | A wrist reaching sideways beyond the student's shoulders (or, with desk calibration, off their desk polygon) | 1 s | 3 s |
+| `PEEPING` | Head turned towards a neighbour | 1 s | 3 s |
+| `ITEM_EXCHANGE` | A wrist close to a neighbouring student's wrist (or, with desk calibration, inside a neighbour's desk polygon) | 1 s | 3 s |
 
 Each event follows a **warning → violation → ended** lifecycle: a condition
 held for the warning time raises a warning (YELLOW); if it persists to the
