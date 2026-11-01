@@ -120,11 +120,15 @@ def _classify(
     confidences: Optional[np.ndarray],
     offset_threshold: float,
     conf_threshold: float,
-) -> Tuple[str, float, float]:
-    """Core classifier. Returns (direction, confidence, normalized_offset)."""
+) -> Tuple[str, float, float, bool]:
+    """Core classifier. Returns (direction, confidence, normalized_offset, profile_guess).
+
+    profile_guess is True when no eye or ear pair was visible and the direction came
+    from _classify_profile: its offset is a fixed value, not a measured head angle.
+    """
     points = _extract_points(keypoints, confidences)
     if points is None:
-        return "UNKNOWN", 0.0, 0.0
+        return "UNKNOWN", 0.0, 0.0, False
 
     def is_valid(pt):
         return pt is not None and pt[2] is not None and float(pt[2]) >= conf_threshold
@@ -134,7 +138,7 @@ def _classify(
     left_ear, right_ear = points["left_ear"], points["right_ear"]
 
     if not is_valid(nose):
-        return "UNKNOWN", 0.0, 0.0
+        return "UNKNOWN", 0.0, 0.0, False
 
     pairs = []
     if is_valid(left_eye) and is_valid(right_eye):
@@ -154,7 +158,7 @@ def _classify(
             pair_scale = 2.0 if a is left_ear else 1.0
             break
     if inter_dist is None:
-        return _classify_profile(nose, left_eye, right_eye, left_ear, right_ear, offset_threshold, is_valid)
+        return _classify_profile(nose, left_eye, right_eye, left_ear, right_ear, offset_threshold, is_valid) + (True,)
 
     ear_gap = 0.0
     if left_ear is not None and right_ear is not None:
@@ -198,7 +202,7 @@ def _classify(
     confidence = float(max(0.0, min(0.95, confidence)))
     # Low confidence is returned as-is (RuleEngine filters by min_confidence);
     # UNKNOWN is reserved for missing keypoints.
-    return direction, confidence, float(normalized)
+    return direction, confidence, float(normalized), False
 
 
 def classify_head_direction(
@@ -222,7 +226,7 @@ def classify_head_direction(
     """
     if offset_threshold is None:
         offset_threshold = _settings_offset_threshold()
-    direction, confidence, _ = _classify(keypoints, confidences, offset_threshold, conf_threshold)
+    direction, confidence, _, _ = _classify(keypoints, confidences, offset_threshold, conf_threshold)
     return direction, confidence
 
 
@@ -283,12 +287,25 @@ class HeadPoseEstimator:
         Returns (yaw_proxy, pitch, roll, direction, confidence, detected);
         pitch/roll are always 0 (not observable from these keypoints).
         """
-        direction, confidence, normalized = _classify(
+        yaw, direction, confidence, detected, _ = self.estimate_from_keypoints_with_source(keypoints, confidences)
+        return (yaw, 0.0, 0.0, direction, confidence, detected)
+
+    def estimate_from_keypoints_with_source(
+        self,
+        keypoints: KeypointsLike,
+        confidences: Optional[np.ndarray] = None,
+    ) -> Tuple[float, str, float, bool, bool]:
+        """
+        (yaw_proxy, direction, confidence, detected, profile_guess). profile_guess marks
+        a near-profile fallback whose yaw is a fixed value: from a high camera it mostly
+        fires on bowed heads and people seen from behind, so it is no head-angle measurement.
+        """
+        direction, confidence, normalized, profile = _classify(
             keypoints, confidences, _settings_offset_threshold(), CONF_THRESHOLD
         )
         if direction == "UNKNOWN" or confidence < CONF_THRESHOLD:
-            return (0.0, 0.0, 0.0, "UNKNOWN", 0.0, False)
-        return (estimate_yaw_proxy(normalized), 0.0, 0.0, direction, float(confidence), True)
+            return (0.0, "UNKNOWN", 0.0, False, False)
+        return (estimate_yaw_proxy(normalized), direction, float(confidence), True, profile)
 
     def estimate_detailed(self, frame=None, person_bbox=None) -> Tuple[float, float, float, str, float, bool]:
         """Deprecated image-based shim; use estimate_from_keypoints. Always UNKNOWN."""
