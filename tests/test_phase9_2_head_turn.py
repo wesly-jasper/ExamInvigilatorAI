@@ -781,3 +781,21 @@ def test_profile_guess_gives_a_direction_but_no_yaw():
     track = SimpleNamespace(track_id=1, pose_history=[], last_detection=det)
     head_dir, head_yaw, *_ = _head_from_track(track, 7, est)
     assert head_dir == "LEFT" and head_yaw is None
+
+
+def test_short_mediapipe_dropout_keeps_the_turn():
+    """Hand over the face: MediaPipe drops out, keypoints (1/4 scale) still show the turn."""
+    from app.api.v1.live import _head_from_track
+    from types import SimpleNamespace
+    est = HeadPoseEstimator()
+
+    def track(kp_yaw, seconds_since_mediapipe):
+        pose = {"yaw": kp_yaw, "direction": "RIGHT", "confidence": 0.8, "frame_id": 9,
+                "timestamp": 10.0, "source": "keypoints"}
+        return SimpleNamespace(track_id=1, pose_history=[pose], last_detection=None,
+                               last_mediapipe_ts=10.0 - seconds_since_mediapipe, last_mediapipe_yaw=70.0)
+
+    assert _head_from_track(track(30.0, 0.5), 9, est)[1] == 70.0   # same side, recent: held
+    assert _head_from_track(track(5.0, 0.5), 9, est)[1] == 5.0     # head came back: not held
+    assert _head_from_track(track(-30.0, 0.5), 9, est)[1] == -30.0 # turned the other way
+    assert _head_from_track(track(30.0, 5.0), 9, est)[1] == 30.0   # MediaPipe reading too old
