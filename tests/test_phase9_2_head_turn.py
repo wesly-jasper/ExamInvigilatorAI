@@ -377,12 +377,44 @@ class TestHeadTurnTemporalPersistence:
         assert len(_peeping(feed.events)) == 1
 
     def test_constant_turn_from_start_becomes_baseline(self):
-        """A student who sits turned from the very start is NOT peeping (relative yaw)."""
+        """With no other students to compare against, a constant turn becomes the baseline."""
         engine = RuleEngine(desk_map={})
         feed = _Feeder(engine)
         feed.run(6.0, {1: "LEFT"})
         assert feed.events == []
         assert engine._timers[1].yaw_baseline == -TURN_YAW
+
+    @staticmethod
+    def _classroom(engine, seconds, yaw_of):
+        """Student 1 among 6 neighbours who face forward (yaw 0); yaw_of(t) gives student 1's yaw."""
+        events = []
+        for i in range(int(round(seconds / STEP))):
+            ts = round(100.0 + i * STEP, 6)
+            states = []
+            for sid in range(1, 8):
+                st = _head_state(sid, "CENTER", i, ts, yaw=yaw_of(i * STEP) if sid == 1 else 0.0)
+                x = 100 + 150 * sid
+                st.track_bbox = BoundingBox(x1=x, y1=100, x2=x + 120, y2=400)
+                states.append(st)
+            for st in states:
+                events += engine.evaluate(st, timestamp=ts, frame_id=i, students=states)
+        return [e for e in events if e.student_id == 1 and e.rule_id == "PEEPING"]
+
+    def test_turned_from_start_among_forward_neighbours_is_peeping(self):
+        """Looking left from the first frame must not be learned as this student's normal."""
+        events = self._classroom(RuleEngine(desk_map={}), RED + 2.0, lambda t: -TURN_YAW)
+        assert events and events[-1].status == EventStatus.ACTIVE
+        assert events[-1].evidence["direction"] == "LEFT"
+
+    def test_turned_only_at_start_then_normal_is_not_peeping(self):
+        """A turn during the baseline warm-up must not make sitting normally look like peeping."""
+        events = self._classroom(RuleEngine(desk_map={}), 8.0, lambda t: -TURN_YAW if t < 1.5 else 0.0)
+        assert all(e.evidence.get("direction") != "RIGHT" for e in events)
+        assert not any(e.status == EventStatus.ACTIVE and e.timestamp > 100.0 + 3.0 + RED for e in events)
+
+    def test_seat_angle_close_to_neighbours_is_allowed(self):
+        """A student sitting 10 deg off their neighbours (within the offset) is not peeping."""
+        assert self._classroom(RuleEngine(desk_map={}), 8.0, lambda t: -10.0) == []
 
     def test_small_deviation_from_baseline_is_center(self):
         engine = RuleEngine(desk_map={})

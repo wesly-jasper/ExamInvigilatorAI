@@ -82,6 +82,10 @@ class Settings(BaseSettings):
     PEEPING_RELATIVE_YAW: bool = True
     PEEPING_YAW_DEVIATION: float = 30.0
     PEEPING_BASELINE_WARMUP_SECONDS: float = 1.5
+    # A learned baseline further than this from the nearest students' head yaw is
+    # replaced by theirs, so a student already turned when first seen is still flagged.
+    PEEPING_BASELINE_MAX_OFFSET: float = 15.0
+    PEEPING_NEIGHBOURS: int = 6
     HEAD_OFFSET_THRESHOLD: float = 0.20
     # Legacy alias of PEEPING_YELLOW (kept in sync when not set explicitly).
     HEAD_TURN_DURATION_SECONDS: float | None = None
