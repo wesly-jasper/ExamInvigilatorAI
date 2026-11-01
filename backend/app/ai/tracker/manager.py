@@ -104,7 +104,7 @@ class TrackingManager:
 
     def __init__(
         self,
-        max_misses: int = 60,
+        max_misses: int = 150,
         min_hits: int = 3,
         lost_threshold: int = 5,
         tentative_max_misses: int = 3,
@@ -126,8 +126,8 @@ class TrackingManager:
 
         # Lifecycle:
         #   lost_threshold        CONFIRMED -> LOST after N consecutive misses
-        #   max_misses            LOST -> REMOVED (60 analysed frames: a student hidden for a few
-        #                         seconds comes back under the same ID)
+        #   max_misses            LOST -> REMOVED (150 analysed frames, ~15 s at stride 3: a student hidden
+        #                         for a while comes back under the same ID)
         #   tentative_max_misses  TENTATIVE -> REMOVED (0 hits) / TENTATIVE_LOST (>=1 hit)
         #   tentative_lost_grace  extra frames before TENTATIVE_LOST -> REMOVED
         #   rescue_iou_threshold  unmatched det overlapping a matched track is a duplicate
