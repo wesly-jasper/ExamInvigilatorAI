@@ -306,6 +306,8 @@ def _head_from_track(t, frame_id: int, head_estimator: HeadPoseEstimator):
         roll = float(lp.get("roll", 0.0))
         conf = float(lp.get("confidence", 0.0))
         stored_dir = lp.get("direction", "UNKNOWN")
+        if lp.get("profile"):
+            yaw = None  # near-profile guess: a direction label, not a measured angle
         if int(lp.get("frame_id", -1)) == int(frame_id) and stored_dir and stored_dir != "UNKNOWN":
             head_dir, detected = stored_dir, True
             pose_dict = {"yaw": yaw, "pitch": 0.0, "roll": 0.0, "confidence": conf, "direction": head_dir}
@@ -319,7 +321,8 @@ def _head_from_track(t, frame_id: int, head_estimator: HeadPoseEstimator):
             if d != "UNKNOWN":
                 head_dir, conf, detected = d, float(c), True
                 try:
-                    yaw = float(head_estimator.estimate_from_keypoints(kpts)[0])
+                    kp_yaw, _, _, _, profile = head_estimator.estimate_from_keypoints_with_source(kpts)
+                    yaw = None if profile else float(kp_yaw)
                 except Exception as exc:
                     app_logger.debug(f"Keypoint yaw estimate failed for track {t.track_id}: {exc}")
                     yaw = 0.0
