@@ -68,6 +68,9 @@ class Track:
     # source is "keypoints" (YOLO keypoint geometry) or "mediapipe_3d" / "mediapipe_3d_cached".
     pose_history: list[dict[str, Any]] = field(default_factory=list)
     last_pose_update_age: int = 0
+    # Media timestamp of the last MediaPipe head pose (fresh or cached) for this track.
+    last_mediapipe_ts: float | None = None
+    last_mediapipe_yaw: float | None = None
 
     # Most recent matched Detection (bbox + metadata["keypoints"]); set on every update.
     last_detection: Any = None

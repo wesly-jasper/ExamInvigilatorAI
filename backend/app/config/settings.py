@@ -90,6 +90,13 @@ class Settings(BaseSettings):
     # Legacy alias of PEEPING_YELLOW (kept in sync when not set explicitly).
     HEAD_TURN_DURATION_SECONDS: float | None = None
     HEAD_TURN_UNKNOWN_GRACE_SECONDS: float = 0.5
+    # MediaPipe and the keypoint estimate are on different scales (a ~70 deg MediaPipe
+    # turn reads ~25 deg from keypoints). When MediaPipe loses the face (a hand over it)
+    # within this many seconds of its last reading and the keypoints still show the head
+    # turned the same way (>= HEAD_POSE_HOLD_MIN_KEYPOINT_YAW), the MediaPipe yaw is held,
+    # so a short dropout does not end and restart a PEEPING turn.
+    HEAD_POSE_SOURCE_HOLD_SECONDS: float = 2.0
+    HEAD_POSE_HOLD_MIN_KEYPOINT_YAW: float = 22.0
 
     # Legacy alias of HANDS_OFF_YELLOW (kept in sync when not set explicitly).
     WRIST_OUTSIDE_DURATION_SECONDS: float | None = None
