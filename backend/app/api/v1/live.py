@@ -536,6 +536,65 @@ def _prefetched_detections(next_batch, detector: DetectionManager):
         pool.shutdown(wait=True, cancel_futures=True)
 
 
+class _FrameRenderer:
+    """
+    Draws the overlay, writes the replay video and publishes the stream JPEG on its own
+    thread, in frame order, so the analysis thread does not wait for drawing and
+    encoding. At most ``max_pending`` frames queue up (then submit() waits).
+    """
+
+    def __init__(self, path: Path, hub, on_codec, max_pending: int = 4):
+        self._path = path
+        self._hub = hub
+        self._on_codec = on_codec
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="render")
+        self._slots = threading.BoundedSemaphore(max_pending)
+        self._writer = None
+        self._size = (0, 0)
+
+    def submit(self, image, students: list[dict], frame_id: int, fps_val: float, writer_fps: float) -> None:
+        self._slots.acquire()
+        future = self._pool.submit(self._render, image, students, frame_id, fps_val, writer_fps)
+        future.add_done_callback(lambda _: self._slots.release())
+
+    def _render(self, image, students, frame_id, fps_val, writer_fps) -> None:
+        try:
+            # Overlay, stream and replay video are rendered at ANNOTATED_MAX_WIDTH:
+            # full-resolution drawing/encoding cost more than detection itself.
+            src_h, src_w = image.shape[:2]
+            scale = min(1.0, float(settings.ANNOTATED_MAX_WIDTH) / float(src_w))
+            if scale < 1.0:
+                base = cv2.resize(image, (int(src_w * scale), int(src_h * scale)), interpolation=cv2.INTER_AREA)
+            else:
+                base = image.copy()
+            disp = _draw_hud(base, students, frame_id, fps_val, scale)
+            if self._writer is None:
+                h_img, w_img = disp.shape[:2]
+                self._size = (w_img - (w_img % 2), h_img - (h_img % 2))
+                self._writer, codec = _open_annotated_writer(self._path, writer_fps, self._size)
+                self._on_codec(codec)
+            encoded = disp
+            if (encoded.shape[1], encoded.shape[0]) != self._size:
+                encoded = cv2.resize(encoded, self._size)
+            self._writer.write(encoded)
+            ok, jpeg = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if ok:
+                self._hub.publish(jpeg.tobytes())
+        except Exception as e:
+            app_logger.warning(f"Live frame render failed: {e}")
+
+    def close(self) -> bool:
+        """Render everything queued, close the video; True if a video was written."""
+        self._pool.shutdown(wait=True)
+        if self._writer is None:
+            return False
+        try:
+            self._writer.release()
+        except Exception as e:
+            app_logger.warning(f"Could not close annotated video {self._path}: {e}")
+        return True
+
+
 def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], video_id: str):
     sess = _get_live_session(session_id)
     if not sess:
@@ -574,9 +633,8 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
     frames_ok = 0
     last_ts: Optional[float] = None
     last_frame_id: Optional[int] = None
-    annotated_writer = None
-    annotated_size = (0, 0)
     annotated_path = Path(sess["processed_video_path"])
+    renderer = _FrameRenderer(annotated_path, hub, lambda codec: _set_session(session_id, processed_video_codec=codec))
     started = False
 
     def handle_events(events, student_ctx: Optional[dict] = None) -> None:
@@ -813,30 +871,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                         cur["video_width"], cur["video_height"] = frame_w, frame_h
 
             if f.image is not None:
-                try:
-                    # Overlay, stream and replay video are rendered at ANNOTATED_MAX_WIDTH:
-                    # full-resolution drawing/encoding cost more than detection itself.
-                    src_h, src_w = f.image.shape[:2]
-                    scale = min(1.0, float(settings.ANNOTATED_MAX_WIDTH) / float(src_w))
-                    if scale < 1.0:
-                        base = cv2.resize(f.image, (int(src_w * scale), int(src_h * scale)), interpolation=cv2.INTER_AREA)
-                    else:
-                        base = f.image.copy()
-                    disp = _draw_hud(base, students, frame_id, fps_val, scale)
-                    if annotated_writer is None:
-                        h_img, w_img = disp.shape[:2]
-                        annotated_size = (w_img - (w_img % 2), h_img - (h_img % 2))
-                        annotated_writer, codec = _open_annotated_writer(annotated_path, fps_val / stride, annotated_size)
-                        _set_session(session_id, processed_video_codec=codec)
-                    encoded = disp
-                    if (encoded.shape[1], encoded.shape[0]) != annotated_size:
-                        encoded = cv2.resize(encoded, annotated_size)
-                    annotated_writer.write(encoded)
-                    ok, jpeg = cv2.imencode(".jpg", disp, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-                    if ok:
-                        hub.publish(jpeg.tobytes())
-                except Exception as e:
-                    app_logger.warning(f"Live frame render failed: {e}")
+                renderer.submit(f.image, students, frame_id, fps_val, fps_val / stride)
 
             if max_frames is not None and frame_id + 1 >= max_frames:
                 break
@@ -855,11 +890,7 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
         app_logger.exception(f"Live worker error: {e}")
         _set_session(session_id, state="error", error=str(e), running=False)
     finally:
-        if annotated_writer is not None:
-            try:
-                annotated_writer.release()
-            except Exception as e:
-                app_logger.warning(f"Could not close annotated video for {session_id}: {e}")
+        has_video = renderer.close()
         if last_ts is not None:
             try:
                 # Close every open incident at the last processed frame.
@@ -889,11 +920,11 @@ def _live_worker(clip_path: Path, session_id: str, max_frames: Optional[int], vi
                 if final_state != "error":
                     stopped = final_state == "stopping" or not cur.get("running", True) or not started
                     final_state = "stopped" if stopped else "completed"
-                if annotated_writer is not None:
+                if has_video:
                     # Clients keep polling until "completed", so the player waits for H.264.
                     cur["state"] = "finalizing" if final_state == "completed" else final_state
                 cur["running"] = False
-        if annotated_writer is not None:
+        if has_video:
             _finalize_processed_video(session_id, annotated_path)
         with live_lock:
             cur = live_sessions.get(session_id)

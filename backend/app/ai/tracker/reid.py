@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import threading
 import time
@@ -18,8 +19,13 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[3]   # backend/
 _PROJECT_ROOT = _BACKEND_ROOT.parent
 _DEFAULT_OSNET_FILE = "osnet_x0_25_msmt17.pt"
 REID_MAX_BATCH = 64
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 # CUDA-graph batch sizes: a batch runs in the smallest bucket that fits, padded.
 REID_GRAPH_BUCKETS = (8, 16, 32, REID_MAX_BATCH)
+
+
+_no_stream = contextlib.nullcontext
 
 
 class LightweightReIDExtractor:
@@ -44,11 +50,15 @@ class LightweightReIDExtractor:
         # bucket size -> (static input, graph, static output); empty = eager forward.
         self._graphs: dict[int, tuple[torch.Tensor, "torch.cuda.CUDAGraph", torch.Tensor]] = {}
         self._graph_lock = threading.Lock()
+        # High-priority stream: ReID runs on the tracking thread while YOLO keeps the GPU
+        # busy from the detection thread; this lets its small kernels go first.
+        self._stream = torch.cuda.Stream(device=self.device, priority=-1) if self.device.type == "cuda" else None
+        self._mean = self._std = None
         self._load_model()
 
         self.transform = T.Compose([
             T.ToTensor(),
-            T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            T.Normalize(mean=list(IMAGENET_MEAN), std=list(IMAGENET_STD)),
         ])
         self._warmup()
 
@@ -198,6 +208,21 @@ class LightweightReIDExtractor:
             graph.replay()
             return static_out[:n].clone()
 
+    def _to_batch(self, crops: list[np.ndarray]) -> torch.Tensor:
+        """
+        Resized BGR crops -> normalised RGB batch on the model device. Same maths as
+        ToTensor + Normalize, done once on the whole batch (on the GPU when there is one)
+        instead of per crop on the CPU.
+        """
+        resized = np.stack([
+            cv2.resize(crop, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR) for crop in crops
+        ])
+        if self._mean is None:
+            self._mean = torch.tensor(IMAGENET_MEAN, device=self.device).view(1, 3, 1, 1)
+            self._std = torch.tensor(IMAGENET_STD, device=self.device).view(1, 3, 1, 1)
+        x = torch.from_numpy(resized).to(self.device).permute(0, 3, 1, 2).flip(1)  # NHWC BGR -> NCHW RGB
+        return (x.float().div_(255.0) - self._mean) / self._std
+
     def extract_embedding(self, frame: np.ndarray, bbox: BoundingBox, _measure: bool = True) -> np.ndarray:
         return self.extract_embeddings(frame, [bbox])[0]
 
@@ -218,19 +243,13 @@ class LightweightReIDExtractor:
         if not crops:
             return embs
         if self.model is not None:
-            for start in range(0, len(crops), REID_MAX_BATCH):
-                chunk = crops[start:start + REID_MAX_BATCH]
-                batch = torch.stack([
-                    self.transform(cv2.cvtColor(
-                        cv2.resize(crop, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR),
-                        cv2.COLOR_BGR2RGB,
-                    ))
-                    for _, crop in chunk
-                ]).to(self.device)
-                feat = self._forward(batch)
-                feat = torch.nn.functional.normalize(feat, p=2, dim=1).cpu().numpy().astype(np.float32)
-                for (idx, _), row in zip(chunk, feat):
-                    embs[idx] = row
+            with torch.cuda.stream(self._stream) if self._stream is not None else _no_stream():
+                for start in range(0, len(crops), REID_MAX_BATCH):
+                    chunk = crops[start:start + REID_MAX_BATCH]
+                    feat = self._forward(self._to_batch([crop for _, crop in chunk]))
+                    feat = torch.nn.functional.normalize(feat, p=2, dim=1).cpu().numpy().astype(np.float32)
+                    for (idx, _), row in zip(chunk, feat):
+                        embs[idx] = row
             return embs
         for idx, crop in crops:
             hist = []

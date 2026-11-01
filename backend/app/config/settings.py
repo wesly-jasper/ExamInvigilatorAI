@@ -113,8 +113,8 @@ class Settings(BaseSettings):
     MEDIAPIPE_FACE_CROP_PADDING: int = 20
     MEDIAPIPE_HEAD_POSE_INTERVAL: int = 5
     MEDIAPIPE_MAX_FACES_PER_FRAME: int = 8
-    # Face Mesh instances run in parallel on CPU threads (identical results, ~3x faster at 4).
-    MEDIAPIPE_WORKERS: int = 4
+    # Face Mesh instances run in parallel on CPU threads (identical results; 8 is ~3.7x faster than 1).
+    MEDIAPIPE_WORKERS: int = 8
     # ReID device: "auto" follows DEVICE (OSNet on CUDA when torchreid + weights are
     # available, else colour histogram); "cpu" forces the colour histogram.
     REID_DEVICE: str = "auto"

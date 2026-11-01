@@ -23,6 +23,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+import numpy as np
 from loguru import logger
 
 from app.config.settings import resolve_project_path, settings
@@ -261,6 +262,19 @@ def _bbox_width(bbox) -> Optional[float]:
     except (TypeError, ValueError, IndexError):
         return None
     return width if width > 0 else None
+
+
+class _FrameStudents(list):
+    """Student list for one evaluate() call, carrying the frame's wrist arrays for ITEM_EXCHANGE."""
+    exchange: Optional["_ExchangeIndex"] = None
+
+
+@dataclass
+class _ExchangeIndex:
+    """Every valid wrist of a frame's students, for vectorised _wrists_meet checks."""
+    points: np.ndarray        # (M, 2) wrist x, y
+    owner_id: np.ndarray      # (M,) student_id of each wrist
+    owner_width: np.ndarray   # (M,) owner's box width, NaN if unknown
 
 
 class ConfirmationGapTracker:
@@ -573,8 +587,44 @@ class RuleEngine:
                 converted.append(self._student_dict(other))
             except Exception as exc:
                 logger.debug(f"Skipping malformed student state: {exc}")
-        self._students_cache = (key, students, converted)
+        self._students_cache = (key, students, converted, self._exchange_index(converted))
         return converted
+
+    def _valid_wrists(self, student: StudentData) -> list:
+        return [w for w in (student.get("left_wrist"), student.get("right_wrist")) if w and w[2] >= self._wrist_conf]
+
+    def _exchange_index(self, students: list[StudentData]) -> _ExchangeIndex:
+        points, owners, widths = [], [], []
+        for other in students:
+            width = _bbox_width(other.get("bbox"))
+            for w in self._valid_wrists(other):
+                points.append((w[0], w[1]))
+                owners.append(int(other.get("student_id", -1)))
+                widths.append(width if width else np.nan)
+        return _ExchangeIndex(
+            points=np.asarray(points, dtype=np.float64).reshape(-1, 2),
+            owner_id=np.asarray(owners, dtype=np.int64),
+            owner_width=np.asarray(widths, dtype=np.float64),
+        )
+
+    def _any_wrists_meet(self, student: StudentData, index: _ExchangeIndex) -> bool:
+        """Same test as any(_wrists_meet(student, other)) over the indexed students, in one pass."""
+        mine = self._valid_wrists(student)
+        if not mine or not len(index.points):
+            return False
+        keep = index.owner_id != int(student.get("student_id"))
+        my_width = _bbox_width(student.get("bbox"))
+        other_width = index.owner_width
+        if my_width:
+            mean_width = np.where(np.isnan(other_width), my_width, (my_width + other_width) / 2)
+        else:
+            mean_width = other_width  # NaN (no width on either side) never meets
+        limit = self._exchange_wrist_distance * mean_width
+        for a in mine:
+            dist = np.hypot(a[0] - index.points[:, 0], a[1] - index.points[:, 1])
+            if np.any(keep & (dist <= limit)):
+                return True
+        return False
 
     def evaluate(
         self,
@@ -608,11 +658,12 @@ class RuleEngine:
         student_id = int(student["student_id"])
         self._student_desk_ids[student_id] = student.get("desk_id")
 
-        students_list: list[StudentData] = [student]
+        students_list: list[StudentData] = _FrameStudents([student])
         if students is not None and (self._desk_map or self._exchange_wrist_distance > 0):
             # Other students only matter for ITEM_EXCHANGE.
             students_list += [d for d in self._frame_student_dicts(students, frame_id, timestamp)
                               if int(d.get("student_id", -1)) != student_id]
+            students_list.exchange = self._students_cache[3]
 
         _, changed = self.update(student, students_list, timestamp=float(timestamp), frame_id=frame_id)
         return changed
@@ -921,7 +972,11 @@ class RuleEngine:
                     exchange_detected = True
                     break
         elif not self._desk_map and self._exchange_wrist_distance > 0:
-            exchange_detected = any(self._wrists_meet(student, other) for other in students)
+            index = getattr(students, "exchange", None)
+            if index is not None:
+                exchange_detected = self._any_wrists_meet(student, index)
+            else:
+                exchange_detected = any(self._wrists_meet(student, other) for other in students)
         if not exchange_detected:
             results.item_exchange.reset()
             timers.exchange_start = None
