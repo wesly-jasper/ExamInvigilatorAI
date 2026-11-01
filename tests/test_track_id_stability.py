@@ -34,3 +34,24 @@ def test_missed_track_holds_its_last_position():
         manager.update([], frame=None)
     predicted = track.motion.predicted_bbox
     assert abs(predicted.x1 - last.x1) <= 6 and abs(predicted.y1 - last.y1) <= 6  # one predict step before the first miss
+
+
+def test_student_hidden_for_a_few_seconds_keeps_its_id():
+    manager = TrackingManager(reid_enabled=False)
+    manager.pose_enabled = manager.mediapipe_enabled = False
+    for f in range(6):
+        manager.update([_det(500, f)], frame=None)
+    tid = manager.tracks[0].track_id
+    for f in range(6, 6 + 45):  # ~4.5 s hidden at stride 3
+        manager.update([], frame=None)
+    manager.update([_det(502, 60)], frame=None)
+    assert [t.track_id for t in manager.tracks] == [tid]
+
+
+def test_lost_tracks_are_not_drawn():
+    from app.api.v1.live import _draw_hud
+    empty, frame = (np.zeros((400, 600, 3), dtype=np.uint8) for _ in range(2))
+    lost = {"track_id": 1, "bbox": [10, 150, 100, 390], "state": "lost"}
+    _draw_hud(empty, [], frame_id=1, fps_val=5.0)
+    _draw_hud(frame, [lost], frame_id=1, fps_val=5.0)
+    assert np.array_equal(frame, empty)
