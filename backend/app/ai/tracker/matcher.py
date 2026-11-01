@@ -49,7 +49,11 @@ class HungarianMatcher:
                 unmatched_detections=[],
             )
 
-        row_ind, col_ind = linear_sum_assignment(cost_matrix)
+        # The solver must pair min(N, M) rows, so a raw GATE_COST would make it
+        # shift a chain of tracks onto their neighbours just to avoid one gated
+        # pair (an ID swap). Capping every pair at max_cost makes "leave it
+        # unmatched" as cheap as any rejected pair (standard cost-limit trick).
+        row_ind, col_ind = linear_sum_assignment(np.minimum(cost_matrix, self.max_cost))
 
         matches = []
 
