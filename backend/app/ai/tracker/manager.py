@@ -634,13 +634,13 @@ class TrackingManager:
             if kpts is not None:
                 t0 = time.perf_counter()
                 try:
-                    yaw, _, _, direction, confidence, detected = estimator.estimate_from_keypoints(kpts)
+                    yaw, direction, confidence, detected, profile = estimator.estimate_from_keypoints_with_source(kpts)
                 except Exception as e:
                     logger.warning("Keypoint head pose failed for track %s: %s", track.track_id, e)
                     continue
                 self._pose_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
                 if detected:
-                    pose.update(yaw=float(yaw), direction=direction, confidence=float(confidence))
+                    pose.update(yaw=float(yaw), direction=direction, confidence=float(confidence), profile=profile)
                     track.last_pose_update_age = track.statistics.age
                     self.total_pose_extractions += 1
                     self.window_pose_extractions += 1

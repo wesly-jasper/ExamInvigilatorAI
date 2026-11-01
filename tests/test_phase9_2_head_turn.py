@@ -412,6 +412,22 @@ class TestHeadTurnTemporalPersistence:
         assert all(e.evidence.get("direction") != "RIGHT" for e in events)
         assert not any(e.status == EventStatus.ACTIVE and e.timestamp > 100.0 + 3.0 + RED for e in events)
 
+    def test_bowed_head_closer_to_camera_axis_than_neighbours_is_not_peeping(self):
+        """Writing students read near 0 deg while upright neighbours read ~35 deg: not peeping."""
+        engine = RuleEngine(desk_map={})
+        events = []
+        for i in range(int(round(8.0 / STEP))):
+            ts = round(100.0 + i * STEP, 6)
+            states = []
+            for sid in range(1, 8):
+                st = _head_state(sid, "CENTER", i, ts, yaw=-2.0 if sid == 1 else 35.0)
+                x = 100 + 150 * sid
+                st.track_bbox = BoundingBox(x1=x, y1=100, x2=x + 120, y2=400)
+                states.append(st)
+            for st in states:
+                events += engine.evaluate(st, timestamp=ts, frame_id=i, students=states)
+        assert [e for e in events if e.rule_id == "PEEPING"] == []
+
     def test_seat_angle_close_to_neighbours_is_allowed(self):
         """A student sitting 10 deg off their neighbours (within the offset) is not peeping."""
         assert self._classroom(RuleEngine(desk_map={}), 8.0, lambda t: -10.0) == []
@@ -748,3 +764,20 @@ class TestRealFootageKeypoint:
         # Relaxed check: at least 20% centers if total >10
         if total > 10:
             assert centers >= 1, "Expected at least one CENTER in real classroom footage"
+
+
+def test_profile_guess_gives_a_direction_but_no_yaw():
+    """Near-profile fallback (one eye + ear) is a label, not a measured angle for PEEPING."""
+    from app.api.v1.live import _head_from_track
+    from types import SimpleNamespace
+    kpts = np.zeros((17, 3), dtype=np.float32)
+    kpts[0] = (100, 50, 0.9)   # nose
+    kpts[1] = (110, 45, 0.9)   # left eye only
+    kpts[3] = (125, 48, 0.9)   # left ear
+    est = HeadPoseEstimator()
+    yaw, direction, conf, detected, profile = est.estimate_from_keypoints_with_source(kpts)
+    assert detected and profile and direction == "LEFT"
+    det = SimpleNamespace(frame_id=7, metadata={"keypoints": kpts})
+    track = SimpleNamespace(track_id=1, pose_history=[], last_detection=det)
+    head_dir, head_yaw, *_ = _head_from_track(track, 7, est)
+    assert head_dir == "LEFT" and head_yaw is None
