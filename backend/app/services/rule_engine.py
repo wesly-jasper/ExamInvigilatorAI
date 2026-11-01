@@ -953,9 +953,13 @@ class RuleEngine:
                 return "CENTER"
             timers.yaw_baseline = float(statistics.median(timers.yaw_warmup_samples))
             timers.yaw_warmup_samples.clear()
-        if timers.yaw_reference is not None and abs(timers.yaw_baseline - timers.yaw_reference) > self._baseline_max_offset:
-            # Not a plausible seat angle here: the student was turned while it was learned.
-            timers.yaw_baseline = timers.yaw_reference
+        ref = timers.yaw_reference
+        if (ref is not None and abs(timers.yaw_baseline - ref) > self._baseline_max_offset
+                and abs(timers.yaw_baseline) > abs(ref)):
+            # Turned further from the camera axis than everyone around: the student was
+            # looking sideways while the baseline was learned. (A bowed head reads closer
+            # to 0 than upright neighbours and keeps its own baseline.)
+            timers.yaw_baseline = ref
         deviation = yaw - timers.yaw_baseline
         if abs(deviation) > self._yaw_deviation:
             # Negative yaw = LEFT (matches head_pose conventions).
