@@ -66,6 +66,27 @@ def _cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
     return 1.0 - float(np.dot(a, b)) / denom
 
 
+def _cosine_distance_matrix(det_embs: list[np.ndarray], track_embs: list[Optional[np.ndarray]]) -> np.ndarray:
+    """
+    _cosine_distance for every (detection, track) pair in one matrix product;
+    NaN where the track has no embedding or a different embedding size.
+    """
+    out = np.full((len(det_embs), len(track_embs)), np.nan)
+    if not det_embs:
+        return out
+    dim = det_embs[0].shape
+    cols = [i for i, e in enumerate(track_embs) if e is not None and e.shape == dim]
+    rows = [r for r, e in enumerate(det_embs) if e.shape == dim]
+    if not cols or not rows:
+        return out
+    D = np.stack([det_embs[r] for r in rows])
+    T = np.stack([track_embs[i] for i in cols])
+    dots = (D @ T.T).astype(np.float64)
+    denom = (np.linalg.norm(D, axis=1)[:, None] * np.linalg.norm(T, axis=1)[None, :]).astype(np.float64) + 1e-6
+    out[np.ix_(rows, cols)] = 1.0 - dots / denom
+    return out
+
+
 def _frame_meta(frame: Optional[Frame]) -> tuple[int, float]:
     if frame is None:
         return 0, 0.0
@@ -142,7 +163,7 @@ class TrackingManager:
         self.mediapipe_interval = max(1, int(getattr(settings, "MEDIAPIPE_HEAD_POSE_INTERVAL", 5)))
         # Cap face-mesh runs per frame (~10 ms each); the most overdue tracks go first.
         self.mediapipe_max_per_frame = max(1, int(getattr(settings, "MEDIAPIPE_MAX_FACES_PER_FRAME", 8)))
-        self.mediapipe_workers = max(1, int(getattr(settings, "MEDIAPIPE_WORKERS", 4)))
+        self.mediapipe_workers = max(1, int(getattr(settings, "MEDIAPIPE_WORKERS", 8)))
         # Face Mesh is not thread-safe: each worker borrows its own instance from this queue.
         self._mp_instances: Optional[queue.SimpleQueue] = None
         self._mp_pool: Optional[ThreadPoolExecutor] = None
@@ -256,7 +277,9 @@ class TrackingManager:
         runs on another thread.
         """
         _ = self.reid_extractor
-        _ = self.head_pose_3d_estimator
+        estimator = self.head_pose_3d_estimator
+        if estimator is not None and self.mediapipe_workers > 1:
+            self._ensure_mp_pool(estimator)
 
     def close(self) -> None:
         """Stop the MediaPipe worker threads and release their Face Mesh instances."""
@@ -278,6 +301,18 @@ class TrackingManager:
             padding=self.mediapipe_padding,
         )
 
+    def _ensure_mp_pool(self, estimator) -> None:
+        if self._mp_pool is not None:
+            return
+        self._mp_instances = queue.SimpleQueue()
+        self._mp_instances.put(estimator)
+        try:
+            for _ in range(self.mediapipe_workers - 1):
+                self._mp_instances.put(self._new_head_pose_3d_estimator())
+        except Exception as e:
+            logger.warning("Extra MediaPipe instances unavailable (%s); fewer workers", e)
+        self._mp_pool = ThreadPoolExecutor(self.mediapipe_workers, thread_name_prefix="mediapipe")
+
     def _estimate_heads_3d(self, estimator, jobs: list[tuple]) -> list[tuple[Any, float]]:
         """
         (result or None, latency_ms) per (image, bbox, keypoints) job, in job order.
@@ -295,15 +330,7 @@ class TrackingManager:
 
         if self.mediapipe_workers <= 1 or len(jobs) <= 1:
             return [run(estimator, job) for job in jobs]
-        if self._mp_pool is None:
-            self._mp_instances = queue.SimpleQueue()
-            self._mp_instances.put(estimator)
-            try:
-                for _ in range(self.mediapipe_workers - 1):
-                    self._mp_instances.put(self._new_head_pose_3d_estimator())
-            except Exception as e:
-                logger.warning("Extra MediaPipe instances unavailable (%s); fewer workers", e)
-            self._mp_pool = ThreadPoolExecutor(self.mediapipe_workers, thread_name_prefix="mediapipe")
+        self._ensure_mp_pool(estimator)
 
         def borrowed(job):
             est = self._mp_instances.get()
@@ -768,15 +795,15 @@ class TrackingManager:
         except Exception as e:
             logger.warning("ReID extraction failed for %d detections: %s", len(columns), e)
             return cost_matrix
-        for j, det_emb in zip(columns, det_embs):
+        distances = _cosine_distance_matrix(det_embs, track_embs)
+        for row, (j, det_emb) in enumerate(zip(columns, det_embs)):
             self.total_reid_extractions += 1
             self.window_reid_extractions += 1
 
             appearance = np.full(len(self.tracks), APPEARANCE_NEUTRAL_COST, dtype=np.float32)
             for i in np.flatnonzero(has_feat):
-                emb = track_embs[i]
-                if emb is not None and emb.shape == det_emb.shape:
-                    appearance[i] = min(1.0, max(0.0, _cosine_distance(det_emb, emb)))
+                if not np.isnan(distances[row, i]):
+                    appearance[i] = min(1.0, max(0.0, distances[row, i]))
             col = cost_matrix[:, j]
             valid = col < GATE_COST
             blended = self.motion_weight * col + self.appearance_weight * appearance
