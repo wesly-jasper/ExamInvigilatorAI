@@ -120,6 +120,8 @@ class StudentRuleTimers:
     yaw_baseline: float | None = None
     yaw_warmup_start: float | None = None
     yaw_warmup_samples: list = field(default_factory=list)
+    # Smoothed head yaw of the nearest students (where heads normally point at this seat).
+    yaw_reference: float | None = None
     exchange_start: float | None = None
     exchange_start_frame: int | None = None
     last_timestamp: float | None = None
@@ -270,6 +272,14 @@ class _FrameStudents(list):
 
 
 @dataclass
+class _YawIndex:
+    """Box centres and head yaw of a frame's students, for the neighbour yaw reference."""
+    centres: np.ndarray       # (N, 2)
+    yaw: np.ndarray           # (N,) NaN when unknown
+    owner_id: np.ndarray      # (N,)
+
+
+@dataclass
 class _ExchangeIndex:
     """Every valid wrist of a frame's students, for vectorised _wrists_meet checks."""
     points: np.ndarray        # (M, 2) wrist x, y
@@ -354,6 +364,8 @@ class RuleEngine:
         self._relative_yaw = bool(s.PEEPING_RELATIVE_YAW)
         self._yaw_deviation = float(s.PEEPING_YAW_DEVIATION)
         self._baseline_warmup = float(s.PEEPING_BASELINE_WARMUP_SECONDS)
+        self._baseline_max_offset = float(s.PEEPING_BASELINE_MAX_OFFSET)
+        self._yaw_neighbours = int(s.PEEPING_NEIGHBOURS)
         self._unknown_grace = float(s.HEAD_TURN_UNKNOWN_GRACE_SECONDS)
         self._hands_unknown_grace = float(s.HANDS_OFF_UNKNOWN_GRACE_SECONDS)
         self._wrist_conf = float(s.WRIST_CONFIDENCE_THRESHOLD)
@@ -587,8 +599,38 @@ class RuleEngine:
                 converted.append(self._student_dict(other))
             except Exception as exc:
                 logger.debug(f"Skipping malformed student state: {exc}")
-        self._students_cache = (key, students, converted, self._exchange_index(converted))
+        self._students_cache = (key, students, converted, self._exchange_index(converted), self._yaw_index(converted))
         return converted
+
+    @staticmethod
+    def _yaw_index(students: list[StudentData]) -> _YawIndex:
+        centres, yaws, owners = [], [], []
+        for other in students:
+            box = _bbox_coords(other.get("bbox"))
+            if box is None:
+                continue
+            yaw = other.get("yaw")
+            centres.append(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
+            yaws.append(float(yaw) if yaw is not None else np.nan)
+            owners.append(int(other.get("student_id", -1)))
+        return _YawIndex(
+            centres=np.asarray(centres, dtype=np.float64).reshape(-1, 2),
+            yaw=np.asarray(yaws, dtype=np.float64),
+            owner_id=np.asarray(owners, dtype=np.int64),
+        )
+
+    def _neighbour_yaw(self, student: StudentData, index: _YawIndex) -> float | None:
+        """Median head yaw of the nearest students with a known yaw (None if fewer than 3)."""
+        box = _bbox_coords(student.get("bbox"))
+        if box is None or not len(index.yaw):
+            return None
+        ok = (index.owner_id != int(student.get("student_id", -1))) & ~np.isnan(index.yaw)
+        if ok.sum() < 3:
+            return None
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        dist = np.hypot(index.centres[ok, 0] - cx, index.centres[ok, 1] - cy)
+        nearest = np.argsort(dist)[: self._yaw_neighbours]
+        return float(np.median(index.yaw[ok][nearest]))
 
     def _valid_wrists(self, student: StudentData) -> list:
         return [w for w in (student.get("left_wrist"), student.get("right_wrist")) if w and w[2] >= self._wrist_conf]
@@ -664,6 +706,8 @@ class RuleEngine:
             students_list += [d for d in self._frame_student_dicts(students, frame_id, timestamp)
                               if int(d.get("student_id", -1)) != student_id]
             students_list.exchange = self._students_cache[3]
+            if self._relative_yaw:
+                student["neighbour_yaw"] = self._neighbour_yaw(student, self._students_cache[4])
 
         _, changed = self.update(student, students_list, timestamp=float(timestamp), frame_id=frame_id)
         return changed
@@ -888,9 +932,16 @@ class RuleEngine:
             timers.hands_off_last_seen = now
         self._apply_level(results.hands_off_desk, now - timers.hands_off_start, yellow, red)
 
-    def _relative_peeping_direction(self, yaw: float | None, timers: StudentRuleTimers, now: float) -> str | None:
+    def _relative_peeping_direction(self, yaw: float | None, timers: StudentRuleTimers, now: float,
+                                    neighbour_yaw: float | None = None) -> str | None:
         """LEFT/RIGHT when the head is turned PEEPING_YAW_DEVIATION away from this
-        student's own baseline yaw, CENTER otherwise, None while unknown/warming up."""
+        student's own baseline yaw, CENTER otherwise, None while unknown/warming up.
+        A baseline more than PEEPING_BASELINE_MAX_OFFSET away from the nearest students'
+        yaw is replaced by theirs, so a student who is already turned when first seen
+        cannot learn it as normal."""
+        if neighbour_yaw is not None:
+            ref = timers.yaw_reference
+            timers.yaw_reference = neighbour_yaw if ref is None else ref + 0.1 * (neighbour_yaw - ref)
         if yaw is None:
             return None
         yaw = float(yaw)
@@ -902,6 +953,9 @@ class RuleEngine:
                 return "CENTER"
             timers.yaw_baseline = float(statistics.median(timers.yaw_warmup_samples))
             timers.yaw_warmup_samples.clear()
+        if timers.yaw_reference is not None and abs(timers.yaw_baseline - timers.yaw_reference) > self._baseline_max_offset:
+            # Not a plausible seat angle here: the student was turned while it was learned.
+            timers.yaw_baseline = timers.yaw_reference
         deviation = yaw - timers.yaw_baseline
         if abs(deviation) > self._yaw_deviation:
             # Negative yaw = LEFT (matches head_pose conventions).
@@ -915,7 +969,7 @@ class RuleEngine:
             yaw = student.get("yaw")
             if yaw is None and isinstance(student.get("head_pose"), dict):
                 yaw = student["head_pose"].get("yaw")
-            direction = self._relative_peeping_direction(yaw, timers, now)
+            direction = self._relative_peeping_direction(yaw, timers, now, student.get("neighbour_yaw"))
         else:
             direction = student.get("head_direction")
         if not self._relative_yaw and direction not in ("LEFT", "RIGHT", "CENTER"):
