@@ -47,7 +47,7 @@ def resolve_model_path(configured: str) -> Path:
 # and a desk-cut upper-body box for one student. They share the head and shoulders;
 # two real neighbours overlapping (front/back rows) do not.
 SAME_PERSON_CONTAINMENT = 0.8   # intersection / smaller box area
-SAME_PERSON_KPT_DIST = 0.15     # mean head+shoulder keypoint distance / smaller box width
+SAME_PERSON_KPT_DIST = 0.20     # mean head+shoulder keypoint distance / smaller box width
 _HEAD_SHOULDER_KPTS = slice(0, 7)  # COCO: nose, eyes, ears, shoulders
 _KPT_MIN_CONF = 0.5
 
