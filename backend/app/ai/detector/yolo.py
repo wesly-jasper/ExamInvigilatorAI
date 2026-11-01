@@ -43,6 +43,56 @@ def resolve_model_path(configured: str) -> Path:
     return (_PROJECT_ROOT / p).resolve()
 
 
+# Same-person duplicates: the NMS-free pose model sometimes returns a full-body box
+# and a desk-cut upper-body box for one student. They share the head and shoulders;
+# two real neighbours overlapping (front/back rows) do not.
+SAME_PERSON_CONTAINMENT = 0.8   # intersection / smaller box area
+SAME_PERSON_KPT_DIST = 0.15     # mean head+shoulder keypoint distance / smaller box width
+_HEAD_SHOULDER_KPTS = slice(0, 7)  # COCO: nose, eyes, ears, shoulders
+_KPT_MIN_CONF = 0.5
+
+
+def suppress_same_person(detections: list[Detection]) -> list[Detection]:
+    """Drop the weaker of two detections of one person, keeping the best keypoint of each joint."""
+    if len(detections) < 2:
+        return detections
+    b = np.array([[d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2] for d in detections], dtype=np.float32)
+    area = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    iw = np.clip(np.minimum(b[:, None, 2], b[None, :, 2]) - np.maximum(b[:, None, 0], b[None, :, 0]), 0, None)
+    ih = np.clip(np.minimum(b[:, None, 3], b[None, :, 3]) - np.maximum(b[:, None, 1], b[None, :, 1]), 0, None)
+    containment = iw * ih / np.maximum(np.minimum(area[:, None], area[None, :]), 1.0)
+    candidates = np.argwhere(np.triu(containment, k=1) >= SAME_PERSON_CONTAINMENT)
+    if candidates.size == 0:
+        return detections
+
+    removed: set[int] = set()
+    # Strongest pairs first, so a chain of duplicates collapses onto one box.
+    order = sorted(candidates.tolist(),
+                   key=lambda p: -max(detections[p[0]].confidence, detections[p[1]].confidence))
+    for i, j in order:
+        if i in removed or j in removed:
+            continue
+        ki, kj = detections[i].metadata.get("keypoints"), detections[j].metadata.get("keypoints")
+        if ki is None or kj is None:
+            continue
+        hi, hj = np.asarray(ki)[_HEAD_SHOULDER_KPTS], np.asarray(kj)[_HEAD_SHOULDER_KPTS]
+        shared = (hi[:, 2] > _KPT_MIN_CONF) & (hj[:, 2] > _KPT_MIN_CONF)
+        if shared.sum() < 2:
+            continue
+        width = max(1.0, float(min(b[i, 2] - b[i, 0], b[j, 2] - b[j, 0])))
+        dist = float(np.hypot(hi[shared, 0] - hj[shared, 0], hi[shared, 1] - hj[shared, 1]).mean()) / width
+        if dist >= SAME_PERSON_KPT_DIST:
+            continue
+        keep, drop = (i, j) if detections[i].confidence >= detections[j].confidence else (j, i)
+        kk = np.asarray(detections[keep].metadata["keypoints"])
+        kd = np.asarray(detections[drop].metadata["keypoints"])
+        detections[keep].metadata["keypoints"] = np.where((kd[:, 2] > kk[:, 2])[:, None], kd, kk)
+        removed.add(drop)
+    if not removed:
+        return detections
+    return [d for k, d in enumerate(detections) if k not in removed]
+
+
 class YOLODetector(Detector):
     """
     Ultralytics YOLO person detector (default model: yolo26n-pose, 17 COCO keypoints).
@@ -127,7 +177,7 @@ class YOLODetector(Detector):
                 class_name=names[self.PERSON_CLASS],
                 metadata=metadata,
             ))
-        return detections, len(xyxy)
+        return suppress_same_person(detections), len(xyxy)
 
     def _update_metrics(self, n_frames: int, elapsed_ms: float, last_detection_count: int) -> None:
         per_frame_ms = elapsed_ms / max(1, n_frames)
