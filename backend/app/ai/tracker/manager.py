@@ -675,6 +675,7 @@ class TrackingManager:
                 if cached is not None:
                     pose = dict(cached, frame_id=frame_id, timestamp=ts, source="mediapipe_3d_cached")
                     self._append_pose(track, pose)
+                    track.last_mediapipe_ts, track.last_mediapipe_yaw = ts, float(cached["yaw"])
                 continue
 
             result, latency_ms = results_by_track[id(track)]
@@ -699,6 +700,7 @@ class TrackingManager:
             }
             self._mp3d_cache[track.track_id] = (self._frame_index, pose)
             self._append_pose(track, pose)
+            track.last_mediapipe_ts, track.last_mediapipe_yaw = ts, float(result.yaw)
             track.last_pose_update_age = track.statistics.age
             self.total_mediapipe_extractions += 1
             self.window_mediapipe_extractions += 1
