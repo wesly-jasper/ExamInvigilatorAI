@@ -160,3 +160,69 @@ def test_reid_cuda_graphs_match_eager():
         eager = extractor.extract_embeddings(frame, boxes)
         extractor._graphs = graphs
         assert min(float(a @ b) for a, b in zip(graphed, eager)) > 0.9999
+
+
+# ---------------------------------------------------------------------------
+# Round 2: vectorised ITEM_EXCHANGE, ReID matrix similarity, render thread
+# ---------------------------------------------------------------------------
+
+def test_vectorised_item_exchange_matches_pairwise():
+    from app.services.rule_engine import _FrameStudents
+
+    engine = RuleEngine(desk_map={})
+    rng = np.random.default_rng(7)
+    for _ in range(300):
+        students = []
+        for sid in range(int(rng.integers(1, 8))):
+            x = float(rng.uniform(0, 600))
+            bbox = None if rng.random() < 0.15 else (x, 100.0, x + float(rng.uniform(0, 120)), 300.0)
+
+            def wrist():
+                if rng.random() < 0.2:
+                    return None
+                return (float(rng.uniform(0, 700)), float(rng.uniform(150, 350)), float(rng.uniform(0, 1)))
+            students.append({"student_id": sid, "bbox": bbox, "left_wrist": wrist(), "right_wrist": wrist()})
+        index = engine._exchange_index(students)
+        for s in students:
+            expected = any(engine._wrists_meet(s, o) for o in students)
+            assert engine._any_wrists_meet(s, index) == expected
+    assert isinstance(_FrameStudents([1]), list)
+
+
+def test_cosine_distance_matrix_matches_pairwise():
+    from app.ai.tracker.manager import _cosine_distance, _cosine_distance_matrix
+
+    rng = np.random.default_rng(2)
+    dets = [rng.random(64).astype(np.float32) for _ in range(6)]
+    tracks = [rng.random(64).astype(np.float32) for _ in range(9)] + [None, np.ones(8, np.float32)]
+    got = _cosine_distance_matrix(dets, tracks)
+    for r, d in enumerate(dets):
+        for i, t in enumerate(tracks):
+            if t is None or t.shape != d.shape:
+                assert np.isnan(got[r, i])
+            else:
+                assert got[r, i] == pytest.approx(_cosine_distance(d, t), abs=1e-6)
+
+
+def test_frame_renderer_keeps_order_and_closes_video(tmp_path, monkeypatch):
+    from app.api.v1 import live
+
+    published, written = [], []
+
+    class Writer:
+        def write(self, img):
+            written.append(int(img[0, 0, 0]))
+
+        def release(self):
+            written.append("released")
+
+    monkeypatch.setattr(live, "_open_annotated_writer", lambda path, fps, size: (Writer(), "mp4v"))
+    monkeypatch.setattr(live, "_draw_hud", lambda disp, *a, **k: disp)
+    codecs = []
+    renderer = live._FrameRenderer(tmp_path / "out.mp4", SimpleNamespace(publish=published.append), codecs.append)
+    for i in range(10):
+        renderer.submit(np.full((4, 4, 3), i, np.uint8), [], i, 25.0, 8.0)
+    assert renderer.close() is True
+    assert written == list(range(10)) + ["released"]
+    assert len(published) == 10 and codecs == ["mp4v"]
+    assert live._FrameRenderer(tmp_path / "none.mp4", None, codecs.append).close() is False
