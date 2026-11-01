@@ -29,6 +29,8 @@ import math
 import pathlib
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 
@@ -145,7 +147,31 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
     if not headless:
         cv2.namedWindow(window, cv2.WINDOW_NORMAL)
 
-    writer = None
+    # Drawing and video writing run on their own thread, in order (as in live.py).
+    render_pool = ThreadPoolExecutor(1, thread_name_prefix="render")
+    rendered: deque = deque()
+    output = {"writer": None}
+    last_disp = None
+
+    def render(image, students, keypoints, frame_id, current_fps, avg_fps, video_fps, infer_ms):
+        frame_h, frame_w = image.shape[:2]
+        scale = min(1.0, float(settings.ANNOTATED_MAX_WIDTH) / float(frame_w))
+        if scale < 1.0:
+            disp = cv2.resize(image, (int(frame_w * scale), int(frame_h * scale)), interpolation=cv2.INTER_AREA)
+        else:
+            disp = image.copy()
+        for kpts in keypoints:
+            _draw_skeleton(disp, kpts, scale, settings.WRIST_CONFIDENCE_THRESHOLD)
+        disp = _draw_hud(disp, students, frame_id, current_fps, scale)
+        _draw_fps_panel(disp, current_fps, avg_fps, video_fps, stride, infer_ms)
+        if output_path:
+            if output["writer"] is None:
+                out = pathlib.Path(output_path)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                output["writer"] = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*"mp4v"),
+                                                   max(1.0, video_fps / stride), (disp.shape[1], disp.shape[0]))
+            output["writer"].write(disp)
+        return disp
     prev_centers: dict[int, tuple[float, float, float]] = {}
     known_track_ids: set[int] = set()
     analysed = 0
@@ -259,7 +285,7 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
                     "warning_violations": warning_rules,
                 })
 
-            # Current FPS: end-to-end analysed frames per second (read + detect + track + rules + draw),
+            # Current FPS: analysed frames per second (detection and drawing run alongside on their own threads),
             # smoothed so the number is readable.
             now = time.perf_counter()
             inst_fps = 1.0 / max(1e-6, now - last_frame_done)
@@ -268,35 +294,24 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
             analysed += 1
             avg_fps = analysed / max(1e-6, now - run_start)
 
-            scale = min(1.0, float(settings.ANNOTATED_MAX_WIDTH) / float(frame_w))
-            if scale < 1.0:
-                disp = cv2.resize(f.image, (int(frame_w * scale), int(frame_h * scale)), interpolation=cv2.INTER_AREA)
-            else:
-                disp = f.image.copy()
-            if skeleton:
-                for t, *_ in collected:
-                    _draw_skeleton(disp, _current_keypoints(t, frame_id)[1], scale, settings.WRIST_CONFIDENCE_THRESHOLD)
-            disp = _draw_hud(disp, students, frame_id, current_fps, scale)
-            _draw_fps_panel(disp, current_fps, avg_fps, video_fps, stride, infer_ms)
-
-            if output_path:
-                if writer is None:
-                    out = pathlib.Path(output_path)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    writer = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*"mp4v"),
-                                             max(1.0, video_fps / stride), (disp.shape[1], disp.shape[0]))
-                writer.write(disp)
+            keypoints = [_current_keypoints(t, frame_id)[1] for t, *_ in collected] if skeleton else []
+            rendered.append(render_pool.submit(render, f.image, students, keypoints, frame_id,
+                                               current_fps, avg_fps, video_fps, infer_ms))
+            # Collect finished frames; wait for the oldest only if 4 are queued.
+            while rendered and (rendered[0].done() or len(rendered) > 4):
+                last_disp = rendered.popleft().result()
+                if not headless:
+                    cv2.imshow(window, last_disp)
 
             if not headless:
-                cv2.imshow(window, disp)
                 key = cv2.waitKey(1) & 0xFF
                 while True:
                     if key in (ord("q"), ord("Q")):
                         raise KeyboardInterrupt
-                    if key in (ord("s"), ord("S")):
+                    if key in (ord("s"), ord("S")) and last_disp is not None:
                         snap = _proj_root / "clips" / f"snapshot_frame_{frame_id}.jpg"
                         snap.parent.mkdir(parents=True, exist_ok=True)
-                        cv2.imwrite(str(snap), disp)
+                        cv2.imwrite(str(snap), last_disp)
                         print(f"Saved snapshot {snap}")
                     if key in (ord("p"), ord("P")):
                         paused = not paused
@@ -319,8 +334,11 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
         video.stop()
         detector.stop()
         tracker.close()
-        if writer is not None:
-            writer.release()
+        render_pool.shutdown(wait=True)
+        for future in rendered:
+            future.result()  # surface render errors
+        if output["writer"] is not None:
+            output["writer"].release()
         if not headless:
             cv2.destroyAllWindows()
 
@@ -328,7 +346,7 @@ def run_visualization(video_path: str, max_frames: int | None, headless: bool, o
     completed = rule_engine.get_completed_events()
     print("=" * 72)
     print(f"  Analysed frames: {analysed} in {elapsed:.1f}s -> average {analysed / elapsed:.1f} FPS (stride {stride})")
-    if output_path and writer is not None:
+    if output_path and output["writer"] is not None:
         print(f"  Annotated video: {output_path}")
     print(f"  Events: {len(completed)} total")
     for ev in completed[:20]:
