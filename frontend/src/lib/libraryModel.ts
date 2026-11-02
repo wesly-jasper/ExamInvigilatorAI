@@ -1,5 +1,5 @@
 import { apiUrl, readDirection, type HistoricalEvidence } from "@/lib/api";
-import type { EvidenceStudentSnapshot, LiveLogEvent, Violation } from "@/types/exam";
+import type { EvidenceStudentSnapshot, LiveLogEvent, Violation } from "@/lib/types";
 
 export interface SessionFolder {
   sessionId: string;

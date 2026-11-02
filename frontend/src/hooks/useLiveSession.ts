@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { analyzeMediaWithLiveSession, checkBackendHealth } from "@/lib/api";
-import type { AnalysisResult, LiveLogEvent, LiveStudent, UploadedMedia } from "@/types/exam";
-import { DEFAULT_MAX_UPLOAD_BYTES, formatBytes } from "./format";
+import type { AnalysisResult, LiveLogEvent, LiveStudent, UploadedMedia } from "@/lib/types";
+import { DEFAULT_MAX_UPLOAD_BYTES, formatBytes } from "@/lib/format";
 
 export type DemoPhase = "upload" | "processing" | "results";
 

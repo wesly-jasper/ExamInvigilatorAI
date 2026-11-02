@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchSampleVideos } from "@/lib/api";
-import type { UploadedMedia } from "@/types/exam";
+import type { UploadedMedia } from "@/lib/types";
 
 export function useExamSamples() {
   const [samples, setSamples] = useState<UploadedMedia[]>([]);
