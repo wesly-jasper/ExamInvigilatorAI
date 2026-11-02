@@ -4,8 +4,8 @@ import {
   fetchPersistedViolations,
   type HistoricalEvidence,
 } from "@/lib/api";
-import type { LiveLogEvent, Violation } from "@/types/exam";
-import { buildLibrary } from "./libraryModel";
+import type { LiveLogEvent, Violation } from "@/lib/types";
+import { buildLibrary } from "@/lib/libraryModel";
 
 const VIOLATION_LIMIT = 100;
 const HISTORY_LIMIT = 500;
@@ -96,7 +96,9 @@ export function useEvidenceLibrary({ liveEvents, sessionRunning, completedSessio
 
   /** Loads history the first time the user opens the saved-evidence view. */
   const ensureHistory = useCallback(() => {
-    if (!historyLoaded.current) void loadHistory();
+    if (historyLoaded.current) return;
+    setLoading(true);
+    void loadHistory().finally(() => setLoading(false));
   }, [loadHistory]);
 
   // Initial load: violations only.
