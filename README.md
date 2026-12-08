@@ -1,4 +1,4 @@
-# ExamInvigilationAI
+# ExamInvigilation-AI
 
 AI-assisted exam invigilation: a FastAPI backend analyses classroom video
 (YOLO pose detection, multi-object tracking, head-pose / hand geometry, a
