@@ -224,6 +224,13 @@ def test_sample_thumbnail_is_a_jpeg(sample_dir):
     assert client.get("/api/v1/video/samples/missing/thumbnail").status_code == 404
 
 
+def test_undecided_review_is_not_an_error():
+    response = client.get("/api/v1/violations/never-reviewed/review")
+    assert response.status_code == 200
+    assert response.json()["review_status"] is None
+    assert client.get("/api/v1/violations/CON/review").status_code == 400
+
+
 def test_windows_reserved_names_rejected():
     for name in ("CON", "nul", "Aux", "COM1", "lpt9"):
         assert not is_safe_id(name)

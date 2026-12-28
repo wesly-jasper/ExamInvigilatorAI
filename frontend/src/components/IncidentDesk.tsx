@@ -8,6 +8,10 @@ import type { EvidenceStudentSnapshot, ReviewAction, Violation } from "@/lib/typ
 
 type Filter = "all" | "violation" | "warning";
 
+/** Look for a clip that is still being written every 5 s, for up to 15 minutes. */
+const CLIP_CHECK_MS = 5000;
+const CLIP_CHECKS = (15 * 60 * 1000) / CLIP_CHECK_MS;
+
 /**
  * The review desk: the incident queue on the left, the chosen incident on the right.
  * Deciding on one moves on to the next undecided incident.
@@ -168,14 +172,15 @@ function IncidentDetail({
   const [savedClip, setSavedClip] = useState("");
   const clip = incident.evidence.available ? incident.evidence.videoUrl : savedClip;
 
-  // A violation's clip is written a few seconds after the session ends: check again until it is there.
+  // A violation's clip is written after the incident ends; after a long session is stopped the
+  // backend can take minutes to encode the queue. Check again until it is there.
   useEffect(() => {
     if (clip || level !== "violation" || incident.origin === "live") return;
     const controller = new AbortController();
     let tries = 0;
     const timer = window.setInterval(() => {
       tries += 1;
-      if (tries > 20) window.clearInterval(timer);
+      if (tries > CLIP_CHECKS) window.clearInterval(timer);
       fetchViolation(incident.id, controller.signal)
         .then((fresh) => {
           if (fresh.evidence.available) {
@@ -184,7 +189,7 @@ function IncidentDetail({
           }
         })
         .catch(() => undefined);
-    }, 3000);
+    }, CLIP_CHECK_MS);
     return () => {
       window.clearInterval(timer);
       controller.abort();

@@ -134,6 +134,7 @@ export type ReviewAction = "CONFIRMED" | "REJECTED";
 export interface ReviewResponse {
   status: string;
   violation_id: string;
-  review_status: ReviewAction;
-  review: Record<string, unknown>;
+  /** Null when the incident has not been decided yet. */
+  review_status: ReviewAction | null;
+  review: Record<string, unknown> | null;
 }
