@@ -112,10 +112,14 @@ def get_violation(event_id: str):
 
 @router.get("/{event_id}/review", summary="Get persisted review decision")
 def get_violation_review(event_id: str):
+    """The invigilator's decision, or review_status null when none has been made yet.
+
+    No decision is the normal state of a new incident, so it is not reported as 404.
+    """
     require_safe_id(event_id, "event_id")
     review = violation_service.get_review(event_id)
     if not review:
-        raise HTTPException(status_code=404, detail="Review not found")
+        return {"status": "none", "violation_id": event_id, "review_status": None, "review": None}
     return {"status": "saved", "violation_id": event_id, "review_status": review["action"], "review": review}
 
 

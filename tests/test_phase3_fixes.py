@@ -208,6 +208,29 @@ def test_sample_with_space_gets_startable_id(sample_dir):
     assert client.get("/api/v1/video/samples/exam_room_1").status_code == 200
 
 
+def test_sample_thumbnail_is_a_jpeg(sample_dir):
+    import cv2
+
+    path = sample_dir / "hall.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (1280, 720))
+    for _ in range(15):
+        writer.write(np.full((720, 1280, 3), 128, np.uint8))
+    writer.release()
+    response = client.get("/api/v1/video/samples/hall/thumbnail")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    image = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
+    assert image.shape[1] == 640
+    assert client.get("/api/v1/video/samples/missing/thumbnail").status_code == 404
+
+
+def test_undecided_review_is_not_an_error():
+    response = client.get("/api/v1/violations/never-reviewed/review")
+    assert response.status_code == 200
+    assert response.json()["review_status"] is None
+    assert client.get("/api/v1/violations/CON/review").status_code == 400
+
+
 def test_windows_reserved_names_rejected():
     for name in ("CON", "nul", "Aux", "COM1", "lpt9"):
         assert not is_safe_id(name)

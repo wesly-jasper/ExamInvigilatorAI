@@ -9,9 +9,9 @@ import type {
   UploadedMedia,
   Violation,
   ViolationOrigin,
-} from "@/types/exam";
+} from "@/lib/types";
 
-export type { EvidenceStudentSnapshot } from "@/types/exam";
+export type { EvidenceStudentSnapshot } from "@/lib/types";
 
 const API_ORIGIN = ((import.meta.env["VITE_API_URL"] as string | undefined) ?? "").replace(
   /\/$/,
@@ -156,6 +156,7 @@ export async function fetchSampleVideos(): Promise<UploadedMedia[]> {
       size: Math.round((video.size_mb ?? 0) * 1_000_000),
       type: "video" as const,
       url: apiUrl(`/api/v1/video/samples/${encodeURIComponent(video.id)}`),
+      thumbnail: apiUrl(`/api/v1/video/samples/${encodeURIComponent(video.id)}/thumbnail`),
       sample: true,
       uploaded: video.id.startsWith("upload_"),
     }));
@@ -180,6 +181,15 @@ export async function fetchPersistedViolations(
     signal ? { signal } : undefined,
   );
   return response.violations.map((item) => toViolation(item));
+}
+
+/** One saved incident, read again (for example to see whether its clip has been written yet). */
+export async function fetchViolation(eventId: string, signal?: AbortSignal): Promise<Violation> {
+  const item = await request<RawViolation>(
+    `/api/v1/violations/${encodeURIComponent(eventId)}`,
+    signal ? { signal } : undefined,
+  );
+  return toViolation(item);
 }
 
 export type HistoricalEvidence = {
