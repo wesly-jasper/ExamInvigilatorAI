@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from app.config.settings import PROJECT_ROOT, resolve_project_path, settings
@@ -86,6 +86,50 @@ def stream_sample(video_id: str):
     if clip_path is None:
         raise HTTPException(status_code=404, detail=f"Video not found: {video_id}")
     return FileResponse(path=str(clip_path), media_type="video/mp4", filename=clip_path.name)
+
+
+THUMBNAIL_WIDTH = 640
+THUMBNAIL_AT_SECONDS = 1.0
+_thumbnails: dict[tuple[str, float], bytes] = {}
+
+
+def _grab_thumbnail(path: Path) -> Optional[bytes]:
+    """One JPEG frame a second into the video, so the dashboard can show any codec the browser cannot play."""
+    import cv2
+
+    capture = cv2.VideoCapture(str(path))
+    try:
+        fps = capture.get(cv2.CAP_PROP_FPS) or 0
+        if fps > 0:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, int(fps * THUMBNAIL_AT_SECONDS))
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = capture.read()
+        if not ok or frame is None:
+            return None
+    finally:
+        capture.release()
+    height, width = frame.shape[:2]
+    if width > THUMBNAIL_WIDTH:
+        frame = cv2.resize(frame, (THUMBNAIL_WIDTH, round(height * THUMBNAIL_WIDTH / width)), interpolation=cv2.INTER_AREA)
+    ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return jpeg.tobytes() if ok else None
+
+
+@router.get("/samples/{video_id}/thumbnail", summary="One still frame of a sample or uploaded video")
+def sample_thumbnail(video_id: str):
+    clip_path = resolve_video_path(video_id)
+    if clip_path is None:
+        raise HTTPException(status_code=404, detail=f"Video not found: {video_id}")
+    key = (str(clip_path), clip_path.stat().st_mtime)
+    data = _thumbnails.get(key)
+    if data is None:
+        data = _grab_thumbnail(clip_path)
+        if data is None:
+            raise HTTPException(status_code=422, detail="Could not read a frame from this video")
+        _thumbnails[key] = data
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
 
 def _looks_like_mp4(header: bytes) -> bool:

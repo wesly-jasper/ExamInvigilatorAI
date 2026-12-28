@@ -17,6 +17,8 @@ export interface UploadedMedia {
   sample?: boolean;
   /** True for videos the backend stored from an earlier upload (`upload_*` ids). */
   uploaded?: boolean;
+  /** One JPEG frame of a stored video; stored samples may use codecs the browser cannot play. */
+  thumbnail?: string;
   file?: File;
 }
 
