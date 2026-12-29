@@ -1,4 +1,4 @@
-# ExamInvigilatorAI — Master README
+# ExamInvigilatorAI — Master README.md
 
 This master README consolidates the complete contents of the project's four documentation files into one document. The source documentation is preserved in full and kept in this order:
 
